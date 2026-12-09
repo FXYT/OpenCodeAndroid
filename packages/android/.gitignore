@@ -1,0 +1,24 @@
+# Gradle build output
+app/build/
+.gradle/
+app/.cxx/
+
+# Machine-local SDK location (gradle convention)
+local.properties
+
+# Local build logs
+*.log
+
+# Release artifacts are published on GitHub Releases, never in the tree.
+*.apk
+
+# Device screenshots: reviewed and chosen individually before adding.
+test-screenshots/
+
+# The engine binaries are regenerable: every official engine build repopulates
+# them via script/populate-jni-libs.ts. Never commit 200+ MB ELFs.
+app/src/main/jniLibs/**/libopencode.so
+
+# Signing sidecars are regenerated with each signed APK.
+*.idsig
+

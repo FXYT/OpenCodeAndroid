@@ -1,0 +1,570 @@
+# OpenCode Android 2.3.0 — Terminal, Workspace, Help and About
+
+Status report for the overhaul build. Date: 2026-12-08 (size/security pass).
+
+- Package: `ai.opencode.android` (renamed from `com.fx.opencode`)
+- Version: `2.3.0` (`versionCode 6`)
+- Visible label: `OpenCode`
+- minSdk 26, targetSdk 36, compileSdk 36
+- Native ABIs: `arm64-v8a`, `x86_64`
+
+Nothing in this report is marked "verified" without a screenshot, a device
+read-back or a build artifact. Items that were only source-reviewed say so.
+
+---
+
+## 1. Terminal root-cause analysis
+
+### 1.1 Symptom
+
+The terminal showed a prompt, but typing appeared to do nothing. The prompt was
+often a restored scrollback buffer, not a live shell. On other runs the app
+showed a white page until the engine finished warming up.
+
+### 1.2 Root causes
+
+**A. The engine service was stopped by Android while the app was backgrounded.**
+
+Logcat showed:
+
+```
+ActivityManager: Stopping service due to app idle ... EngineService
+```
+
+The service was a background service. Android killed it, the engine child died,
+and every PTY died with it. The terminal UI restored its serialized buffer, so
+the prompt still looked alive. Keystrokes went to a dead websocket.
+
+Fix: `EngineService` is now a foreground service with type `specialUse` and an
+ongoing, low-importance notification. Verified on the emulator:
+
+```
+isForeground=true foregroundId=1
+foregroundNoti=Notification(channel=opencode-engine ...)
+```
+
+It survives Home, and swipe-away removes the service, notification and engine
+child together.
+
+**B. Android cannot use the desktop PTY backend.**
+
+- `bun-pty` has no bionic build.
+- Android 10+ W^X blocks executing binaries from app-writable storage at
+  targetSdk 29+. Only APK-bundled `lib*.so` files can be executed.
+- The engine's bionic build cannot open raw TCP sockets (`Bun.connect` rejects
+  even a live loopback listener; `node:net` never completes a connect).
+
+Fix: the app hosts an in-process PTY broker (`PtyBroker.kt` +
+`libopencodepty.so`). The engine talks to it over loopback HTTP with NDJSON
+control frames and raw byte streams. The broker owns the real pty master and
+spawns `/system/bin/sh -l`. Every broker request now carries a per-process
+256-bit token (`x-opencode-pty-token`, generated in `PtyBroker`, passed to the
+engine only via `OPENCODE_ANDROID_PTY_BROKER_TOKEN`); unauthenticated requests
+get `401`. Verified end-to-end: Terminal 1 prompt `~/workspace $` on the new
+build (`emu-71-terminal.png`).
+
+**C. Cold start could leave `#root` empty.**
+
+The engine published its bind line while the UI assets were still warming. The
+WebView's module-script requests were reset (`net::ERR_CONNECTION_RESET`) and the
+page never mounted. A `verifyUiMounted` check now runs 2 s after
+`onPageFinished`, reloads with a cache-busting query up to twice, and resets its
+retry budget for each new engine lifetime. Cold start now reaches Home on the
+emulator (about 2 minutes on this 2 GB, 2-vCPU AVD).
+
+**D. The prompt showed a long internal Android path.**
+
+Android's mksh does not expand bash-style `\w` in `PS1`. `HOME` is anchored at
+the parent of the selected workspace and `PS1` calls a small mksh function that
+prints `~`, `~/Documents` or the real path. The shell's cwd is unchanged; only
+the display is shortened.
+
+**E. The UI's implicit project cwd overrode the workspace setting.**
+
+`packages/core/src/pty.ts` now reads the Terminal & Workspace sync file for
+every new terminal on Android and gives it precedence over the cwd sent by the
+UI. A change applies without restarting the engine.
+
+**F. Input on the 2 GB emulator was delayed, not lost.**
+
+During one run, text and Enter appeared to be ignored for several minutes.
+Logcat showed the global event stream reconnecting repeatedly and
+`server thrashing detected`. The emulator was starved (2 vCPU, 2 GB, software
+GPU). After it settled, every queued key event executed:
+
+```
+~/workspace $ echo INPUT_OK_123
+INPUT_OK_123
+~/workspace $
+```
+
+This is recorded as an emulator performance limitation, not a proven input
+defect. Physical-device input is still the acceptance test.
+
+### 1.3 Terminal architecture
+
+```
+WebView (Solid UI, ghostty-web 0.3.0 canvas terminal)
+  │  onData → websocket /api/pty/:id/connect
+  ▼
+libopencode.so (Bun engine, separate process)
+  │  HTTP loopback, NDJSON control + raw data streams
+  ▼
+PtyBroker.kt (app process) ── JNI ── libopencodepty.so
+  │  forkpty + exec
+  ▼
+/system/bin/sh -l   (mksh, TERM=xterm-256color)
+```
+
+- PTY output is retained in a 2 MB ring buffer per session and replayed from an
+  absolute cursor; exited sessions stay observable up to 25 entries.
+- WebView input uses a hidden textarea inside a `contenteditable` container.
+  `keydown` handles hardware keys, `beforeinput`/composition handles the Android
+  IME, and duplicate events are suppressed.
+- WebView 109 needs runtime polyfills (`Map.groupBy`, `Promise.withResolvers`,
+  `Promise.try`, ES2023 array methods, `URL.canParse`, `AbortSignal.any`).
+
+### 1.4 Evidence
+
+| What | Evidence |
+| --- | --- |
+| Short prompt, live shell | `test-screenshots/emu-42-term.png` |
+| Text + Enter + command output | `test-screenshots/emu-46-a.png` |
+| Git in terminal | `test-screenshots/emu-48-git.png` |
+| Bundled git helpers | `test-screenshots/emu-49-bin.png` |
+| Toolchain probe | `test-screenshots/emu-47-tools.png` |
+| Before (long path prompt) | `test-screenshots/emu-25-terminal1.png`, `emu-27-pwd.png` |
+| Custom workspace prompt | `test-screenshots/emu-33-term-default.png` |
+| Inaccessible workspace error | `test-screenshots/emu-34-inacc.png` |
+
+Earlier websocket-level PTY tests (not UI) verified pipes, redirection,
+background jobs, heavy output, resize, Ctrl+C, and separate stdout/stderr.
+
+---
+
+## 2. Terminal & Workspace
+
+- Settings → Preferences → **Terminal & Workspace**.
+- Native Android directory picker (SAF). The tree id is mapped back to a real
+  filesystem path; the shell needs a POSIX path, not a document URI.
+- The chosen folder is persisted in `shared_prefs/opencode-android.xml`
+  (`terminal.workspace`) and mirrored to
+  `files/terminal-workspace` for the engine.
+- The active directory is shown as a readable label (`Internal storage/Documents`).
+- **Restore default** returns to `~/workspace` and clears the sync file.
+- Inaccessible or revoked folders produce an explicit error:
+  "The shell cannot access this folder. Choose it again, or restore the default
+  workspace." There is no silent fallback.
+- Verified on the emulator: pick Documents → new terminal shows `~/Documents $`;
+  restart app → still `~/Documents $`; restore default → `~/workspace $`;
+  persistence file cleared.
+
+Android storage note shown in the UI: shared-storage folders can be readable
+while still refusing `access(X_OK)` through FUSE, so validation uses
+`statSync().isDirectory()` and lets spawn report the real failure.
+
+Evidence: `emu-33-*`, `emu-34-inacc.png`, `emu-33-persist-term.png`.
+
+---
+
+## 3. Help & support
+
+- Every Help entry point (drawer and mobile titlebar) opens the same
+  "Help & support" dialog.
+- Two destinations, each with its authentic logo:
+  - **Discord** → `https://discord.com/invite/opencode`
+  - **Telegram** → `https://t.me/OpenCodeAndroid`
+- Links use the system browser as a fallback when the app is not installed.
+  The Discord destination is unchanged.
+- Verified on the emulator by opening both from the dialog; Telegram resolved to
+  `t.me/OpenCodeAndroid` in Chrome.
+
+Evidence: `test-screenshots/emu-34-help.png`, `emu-30-help.png`,
+`emu-30-discord*.png`, `emu-30-telegram*.png`.
+
+---
+
+## 4. About
+
+- Ground-up layout: wordmark, "ANDROID" divider, one-line description,
+  version / engine / license chips, feature cards, developer card, link tiles,
+  project section.
+- Authentic brand SVGs: GitHub mark, Telegram paper plane, Instagram camera,
+  OpenCode identity. No generic Lucide substitutes.
+- Developer: Raushan, "Independent developer building OpenCode for Android",
+  avatar, GitHub, Telegram, Instagram.
+- Project: OpenCode Android, MIT, source repository, official OpenCode and
+  upstream source links.
+- Technical details: app version from `PackageManager` (`2.3.0 (6)`), engine
+  version `2.2.0`, Android 13 / API 33, WebView `109.0.5414.123` on the emulator.
+
+- Project body reworded: "An Android build that tracks the official OpenCode
+  source…" (no "custom build" branding anywhere; no Custom-build badge).
+- All four destinations re-verified clickable on the emulator build:
+  GitHub `FXYT/OpenCodeAndroid`, Telegram `@OpenCodeAndroid`, Instagram
+  `@_raushan_yt_`, Website `opencodeandroid.space-z.ai`.
+
+**Approval status: awaiting explicit approval.** Current screenshots (clean,
+search empty): `emu-77-about-top.png`, `emu-78-about-dev.png`,
+`emu-79-about-project.png`. Not marked approved without user sign-off.
+
+---
+
+## 5. Website link and domain-change strategy
+
+- Tile label: `opencodeandroid.space-z.ai`, globe icon, opens the site in the
+  browser.
+- Resolution is in `packages/app/src/runtime/links.ts`:
+  1. compiled-in HTTPS URL is the safe default;
+  2. last valid value is cached locally;
+  3. a GitHub-hosted JSON config
+     (`https://raw.githubusercontent.com/FXYT/OpenCodeAndroid/main/website.json`)
+     can change the URL without rebuilding the APK;
+  4. only HTTPS URLs on the allowlist are accepted;
+  5. offline or invalid config falls back to the cached/compiled value.
+- End-to-end verified in both directions without an APK rebuild: temporarily
+  pointed the config at `https://example.com/`, remounted About, saw `example.com`;
+  reverted to the real domain, saw `opencodeandroid.space-z.ai` again.
+
+Evidence: `emu-35-about-web2.png`, `emu-36-about-dev.png`, `emu-61-about-web.png`.
+
+---
+
+## 6. Runtimes and toolchains
+
+Verified inside the app terminal on the emulator:
+
+| Tool | Status | Evidence |
+| --- | --- | --- |
+| `/system/bin/sh` (mksh) | Working | prompt + commands |
+| Toybox / Android system utilities | Working | `ls`, `pwd`, `echo` |
+| Git 2.56.0 | Working | `git --version` |
+| Git HTTP(S)/FTP remotes | Bundled | `files/bin/git-remote-*` |
+| Python / pip | Not available | `which python3` empty |
+| Node / npm | Not available | `which node` empty |
+| Rust / cargo | Not available | `which rustc cargo` empty |
+| GCC / Clang | Not available | `which gcc clang` empty |
+| CMake / Make | Not available | `which cmake make` empty |
+
+Why the rest are not bundled:
+
+- Android 10+ W^X at targetSdk 29+ blocks `exec` from app-writable storage.
+  A downloaded or extracted toolchain cannot run. Only APK-bundled `lib*.so`
+  binaries can be executed.
+- Shipping Python + Node + Rust + LLVM as `lib*.so` would add hundreds of MB and
+  a large maintenance surface. It is not implemented in this build.
+- There are therefore no `pip`, `npm` or `cargo` package managers in the
+  terminal. This is stated here rather than hidden.
+- Rust/C++ profiling for hot paths was not performed; there is no measured
+  justification yet, so no native rewrite was attempted.
+
+The engine itself is a Bun-compiled native library; that does not expose a
+`node` or `bun` CLI in the terminal.
+
+---
+
+## 7. Security and platform behavior
+
+Implemented and verified in source/build (2026-12-08 pass):
+
+- Foreground service with `specialUse` type and ongoing notification.
+- `android:allowBackup="false"`, network security config, non-exported service
+  and receivers, exported launcher activity only.
+- **PTY broker token authentication** (see §1.2B): per-process secret, `401` on
+  missing/wrong token, engine is the only holder.
+- **WebView hardening** (`MainActivity.kt`): `allowFileAccess=false`,
+  `allowContentAccess=false`, file-URL access off, universal access off,
+  automatic windows off, geolocation off, `MIXED_CONTENT_NEVER_ALLOW`.
+  Release builds no longer forward WebView console messages to logcat
+  (debug builds only); page-finish logging keeps the auth token redacted.
+- **External-link scheme allowlist** (`Bridge.openUrl`): only
+  `http/https/mailto/tel` are handed to the system; `intent:`, `file:` and
+  `javascript:` URIs from page content are dropped.
+- **R8 release shrinking**: `isMinifyEnabled=true`, `isShrinkResources=true`,
+  packaging excludes for `META-INF/*.version` and Kotlin tooling metadata.
+  Keep rules for the `@JavascriptInterface` Bridge methods and the JNI
+  `OpenCodePtyNative` class. `classes.dex` fell from 2,169 KB to 95 KB.
+  Native `.so` files were already stripped (no `.symtab`/`.debug_*`); release
+  symbol stripping (`stripReleaseDebugSymbols`) also runs.
+- WebView debugging remains gated behind `FLAG_DEBUGGABLE` (release off).
+- Updater hardening in `UpdateManager.kt`:
+  - HTTPS-only download;
+  - package name must be `ai.opencode.android`;
+  - signing certificate digest must match;
+  - incoming `versionCode` must be newer;
+  - explicit `PENDING_USER_ACTION` handling.
+- Package rename across manifest, Gradle namespace/applicationId, Kotlin
+  packages, JNI symbols, ProGuard, FileProvider authority, deep links, updater,
+  notifications and docs.
+
+Not implemented / residual risk:
+
+- No Android Keystore or `EncryptedSharedPreferences` wrapper. Provider API keys
+  are stored by the engine in app-private storage (`auth.json`), protected by the
+  Android app sandbox, not by a hardware-backed key.
+- The remote `website.json` config is trusted via GitHub TLS + HTTPS-only
+  allowlist validation in `links.ts`; there is no additional signature check on
+  the JSON. A compromised repo could point the About tile at an arbitrary
+  HTTPS site (the tile only opens a browser; it grants no app privileges).
+- The build artifacts in this report are signed with the Android **debug**
+  keystore, not a production release key.
+
+---
+
+## 8. Build artifacts
+
+Built 2026-12-08 with both engines compiled **without JSC bytecode**
+(`OPENCODE_BYTECODE=0`, env-gated in `packages/cli/script/build.ts`, default
+still bytecode upstream) plus R8 shrinking:
+
+Engine `libopencode.so` (uncompressed):
+
+| ABI | Bytecode build | No-bytecode build | Δ |
+| --- | ---: | ---: | ---: |
+| x86_64 | 234,379,600 | 185,436,784 | −48,942,816 (−20.9%) |
+| arm64-v8a | 228,991,352 | 179,970,424 | −49,020,928 (−21.4%) |
+
+The `.bun` section shrank from ~109 MB to ~62 MB (x86_64), consistent with
+dropping the duplicated JSC bytecode copy of the bundle + 24.5 MB brotli web
+archive. Cold start on the emulator still reaches Home (see §9); no startup
+regression was measurable on the 2 GB AVD and none is claimed for hardware.
+
+Signed APKs (zipalign `-p 4`, apksigner v2+v3, debug keystore):
+
+| Artifact | Size (bytes) | Before | ABIs | SHA-256 |
+| --- | ---: | ---: | --- | --- |
+| `app-release-universal-signed.apk` | 175,896,867 | 223,304,045 (−21.2%) | arm64-v8a + x86_64 | `71455737…9e1` |
+| `app-release-arm64-v8a-signed.apk` | 86,661,063 | 110,680,081 (−21.7%) | arm64-v8a | `dd6ac503…ee4` |
+| `app-release-x86_64-signed.apk` | 89,425,848 | 113,448,962 (−21.2%) | x86_64 | `bed8598d…3b9634` |
+
+Hashes above are the final 2026-12-08 artifacts (PTY native fixes, SAF Open
+Project picker, updater asset/cancel, `GIT_PAGER=cat`, Preview shiki-js
+fallback); sizes unchanged because the native/dex deltas are small.
+
+x86_64 APK composition (top entries, uncompressed/compressed in the trimmed
+per-ABI APK): `libopencode.so` 185,362,768 / 83,012,859, `librg.so`
+5,408,904 / 2,156,737, `libgit.so` 4,083,008 / 2,048,036, `libgitremote.so`
+3,981,064 / 2,011,597, `classes.dex` 95,144 / 45,284. The engine ELF
+dominates; further large wins would need upstream bundle/web-archive
+reductions, not app-side stripping (already stripped, minified, R8-shrunk).
+
+Common badging: `package=ai.opencode.android`, `versionCode=6`,
+`versionName=2.3.0`, label `OpenCode`, minSdk 26, targetSdk 36.
+Certificate SHA-256:
+`32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450`.
+
+Install notes:
+
+- The old universal 223 MB APK previously failed to install on the 2 GB
+  emulator with `Failure calling service package: Broken pipe (32)`. The
+  per-ABI x86_64 APK (89.4 MB) installs cleanly (`Success`, data preserved)
+  and is the emulator test artifact. Universal install on this AVD was not
+  re-attempted.
+- The arm64 APK has not been installed on physical hardware in this session;
+  the Redmi was offline.
+
+---
+
+## 9. Test matrix
+
+| Test | Environment | Result | Evidence |
+| --- | --- | --- | --- |
+| Terminal text + Enter + output | Android 13 x86_64 emulator | Pass (after emulator lag cleared) | `emu-46-a.png` |
+| Short prompt `~/workspace` | same | Pass | `emu-42-term.png` |
+| Custom workspace + persistence | same | Pass | `emu-33-persist-term.png` |
+| Restore default | same | Pass | `emu-33-reset.png` |
+| Inaccessible folder error | same | Pass | `emu-34-inacc.png` |
+| Help dialog Discord/Telegram | same | Pass | `emu-34-help.png` |
+| Git init/add/commit/log/status in terminal | same (PTY websocket) | Pass; `git log` initially failed on missing `less` pager, fixed with `GIT_PAGER=cat`/`PAGER=cat` in engine env, retest shows `6b65ccb (HEAD -> master) init`, clean status | `pty-git-test2.py` run 2026-12-08 |
+| Open Project via native SAF picker | same | Pass; picker now uses Android DocumentsUI (shared storage visible), picked Documents → project added, Home filtered to Documents. Previously the in-server dialog started at the engine HOME and could only show the workspace subtree | `emu-82-projects-menu.png`, `emu-84-saf-picker2.png`, `emu-85-saf-allow.png`, `emu-86-project-added.png` |
+| PTY native EINTR/EAGAIN/wait/close | same | Implemented (retry loops, heap-buffer read, blocking reap in close); terminal spawn + Git flow exercised on the new native lib | Git flow above; signal-interrupt unit scenario not isolated |
+| Idle memory | same | App process PSS 54,124 KB; engine process PSS 396,428 KB at Home idle (2 GB AVD; includes mmap-shared engine image) | `dumpsys meminfo` 2026-12-08 |
+| File Preview (Changes → Open file) | same | Was blank: Pierre `highlights` wasm sync-compile refused on Chrome 109 main thread. Fixed via shiki-js fallback + TextMate theme registration; content now renders in debug and final release builds | `emu-99-preview.png` (blank, before), `emu-108-preview-fixed2.png` (debug, after), `emu-109-preview-release.png` (release, after) |
+| Terminal clipboard pill (real long-press) | same | Pill (Copy/Paste/Select all) opens under adb long-press; app pid constant throughout, no ANR/crash. Content round-trip not conclusively shown under synthetic tap timing | `emu-92-longpress2.png`, `emu-94-copypaste.png` |
+| About website remote config | same | Pass, both directions | `emu-35-about-web2.png`, `emu-61-about-web.png` |
+| Foreground engine service | same | Pass | `dumpsys activity services` |
+| Swipe-away cleanup | same | Pass | service/notification/child gone |
+| Renderer crash recovery | same | Pass | `onRenderProcessGone` rebuild + `?oc_reload` |
+| Cold start Home | same | Pass, ~2 min | `emu-40-home.png` |
+| Cold start, no-bytecode + R8 build | same | Pass; `am start -W` TotalTime 8967 ms, engine spawned, `page finished` then Home rendered with data intact (arm64 engine build running concurrently, so absolute times are contention-inflated) | `emu-68-coldstart.png`, `emu-69-coldstart2.png` |
+| PTY broker token auth | same | Pass; terminal spawns with token, prompt `~/workspace $` | `emu-71-terminal.png` |
+| About (clean, reworded) | same | Pass; top/developer/project sections, no "Custom build" | `emu-77-about-top.png`, `emu-78-about-dev.png`, `emu-79-about-project.png` |
+| Help dialog on new build | same | Pass | `emu-80-help.png` |
+| Universal APK install | same | Blocked historically (broken pipe at 223 MB); not re-attempted at 175.9 MB | install log |
+| Physical Redmi install | Redmi Note 10S | Blocked, USB offline | `adb devices` |
+| ARM64 runtime | none | Not tested | build only |
+| Updater guards | source + prior T20 run | Implemented, new guards not E2E | T20 evidence for old flow |
+| Python/Node/Rust/C++ | terminal | Not available | `emu-47-tools.png` |
+
+Emulator limits: 2 vCPU, 2 GB RAM, software GPU, 720×1560 @320. It produced
+multi-minute input/render stalls and repeated event-stream reconnects under
+load. Those are recorded as environment limitations; they must not be presented
+as hardware results.
+
+---
+
+## 10. Modified files
+
+Git status at the time of this report (the repository was already dirty; nothing
+was reset or overwritten):
+
+```
+ M packages/android/AUDIT.md
+ M packages/android/DEVICE-TEST-RUNBOOK.md
+ M packages/android/README.md
+ M packages/android/app/build.gradle.kts
+ M packages/android/app/proguard-rules.pro
+ M packages/android/app/src/main/AndroidManifest.xml
+ D packages/android/app/src/main/java/com/fx/opencode/Bridge.kt
+ D packages/android/app/src/main/java/com/fx/opencode/EngineService.kt
+ D packages/android/app/src/main/java/com/fx/opencode/MainActivity.kt
+ D packages/android/app/src/main/java/com/fx/opencode/OpenCodePtyNative.kt
+ D packages/android/app/src/main/java/com/fx/opencode/PtyBroker.kt
+ D packages/android/app/src/main/java/com/fx/opencode/UpdateManager.kt
+ D packages/android/app/src/main/java/com/fx/opencode/UpdateResultReceiver.kt
+ M packages/android/app/src/main/native/opencodepty.c
+ M packages/android/app/src/main/res/values/strings.xml
+ M packages/app/src/custom-elements.d.ts
+ M packages/app/src/home/projects/controller.tsx
+ M packages/app/src/runtime/i18n/en.ts
+ M packages/app/src/runtime/platform/android.ts
+ M packages/app/src/runtime/polyfills.ts
+ M packages/app/src/settings/about/about.tsx
+ M packages/app/src/settings/pages.ts
+ M packages/app/src/settings/route.ts
+ M packages/app/src/settings/settings.css
+ M packages/app/src/settings/shell.tsx
+ M packages/app/src/shell/titlebar/titlebar.tsx
+ M packages/app/vite.config.ts
+ M packages/core/src/pty.ts
+ M packages/core/src/pty/pty.android.ts
+ M packages/ui/src/icons/icon/additional-icons.ts
+?? packages/android/app/src/main/java/ai/          (renamed package)
+?? packages/app/src/help/                          (support dialog)
+?? packages/app/src/runtime/links.ts               (website resolution)
+?? packages/app/src/runtime/terminal-workspace.ts  (Android workspace bridge)
+?? packages/app/src/settings/terminal/             (Terminal & Workspace page)
+?? website.json
+```
+
+New Kotlin files: `Bridge.kt`, `EngineService.kt`, `MainActivity.kt`,
+`OpenCodePtyNative.kt`, `PtyBroker.kt`, `TerminalWorkspace.kt`,
+`UpdateManager.kt`, `UpdateResultReceiver.kt` under
+`app/src/main/java/ai/opencode/android/`.
+
+New UI files: `help/support-dialog.tsx`, `help/support-dialog.css`,
+`settings/terminal/terminal.tsx`, `settings/terminal/terminal.css`,
+`runtime/links.ts`, `runtime/terminal-workspace.ts`.
+
+---
+
+## 11. Status table
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Foreground engine service | **COMPLETED AND VERIFIED** | emulator, survives background |
+| PTY transport (broker) | **COMPLETED AND VERIFIED** | websocket tests + UI commands |
+| Terminal keyboard input | **COMPLETED AND VERIFIED** | text, Enter, output; emulator lag documented |
+| Short workspace prompt | **COMPLETED AND VERIFIED** | `~/workspace`, `~/Documents` |
+| Terminal & Workspace picker | **COMPLETED AND VERIFIED** | persist, reset, error state |
+| Help dialog (Discord/Telegram) | **COMPLETED AND VERIFIED** | both links open |
+| About redesign | **IMPLEMENTED, APPROVAL PENDING** | screenshot shown for sign-off |
+| Website remote config | **COMPLETED AND VERIFIED** | both directions, no rebuild |
+| Package rename | **COMPLETED AND VERIFIED (build)** | no stale `com.fx.opencode` in app sources |
+| Per-ABI builds | **COMPLETED AND VERIFIED (build)** | arm64 + x86_64 signed |
+| Updater guards | **IMPLEMENTED TESTING PENDING** | prior T20 flow passed; new guards not E2E |
+| Physical Redmi verification | **BLOCKED** | USB offline |
+| ARM64 runtime verification | **BLOCKED** | no device attached |
+| Universal APK emulator install | **BLOCKED** | 223 MB install broken pipe; 175.9 MB not re-attempted |
+| Python/Node/Rust/C++ toolchains | **NOT STARTED** | W^X + size; documented |
+| Git toolchain | **COMPLETED AND VERIFIED (emulator)** | init/add/commit/log/status in terminal; HTTPS clone not retested this pass |
+| Open Project picker | **COMPLETED AND VERIFIED (emulator)** | native SAF picker replaces HOME-bound server dialog; Documents added as project |
+| Updater asset selection + cancel | **IMPLEMENTED, TESTING PENDING** | universal-asset selection for multi-APK releases; real disconnect-on-cancel (no contract cancel status, emits terminal error) |
+| Keystore-backed API keys | **NOT STARTED** | app-private storage only |
+| PTY broker authentication | **COMPLETED AND VERIFIED** | per-process token, terminal spawns on new build |
+| APK size optimization | **COMPLETED AND VERIFIED (build+emulator)** | −21% all artifacts; no-bytecode engines both ABIs |
+| WebView/file-access hardening | **IMPLEMENTED, TESTING PENDING (hardware)** | source + emulator smoke (Home/terminal/About/Help work) |
+| R8 minify/shrink | **COMPLETED AND VERIFIED (build+emulator)** | dex 2,169 KB → 95 KB; bridge/JNI keeps verified by running app |
+| Rust/C++ profiling | **NOT STARTED** | no measured justification |
+| About explicit approval | **PENDING** | user sign-off required |
+
+---
+
+## 12. Blockers and next steps
+
+1. Reconnect the Redmi (`w4hyzpsszprgibsk` was `offline`).
+2. Resolve the existing `ai.opencode.android` signer/installer conflict without
+   destructive uninstall; verify whether the installed 0.1.1 app can be updated
+   or must be removed with user consent.
+3. Install the arm64 APK and re-run: terminal input, workspace picker, Help,
+   About, foreground service, cold start.
+4. Re-run the updater end-to-end with the new package/signer/version guards.
+5. Broker authentication is done. Decide whether to add Keystore-backed
+   secrets storage for provider API keys.
+6. Only after hardware verification: mark ARM64 and physical-device rows as
+   verified, and publish. Re-run the no-bytecode startup comparison on the
+   Redmi (the emulator AVD is too slow/contention-bound for a fair A/B).
+7. Obtain explicit approval for the About design before calling it accepted.
+8. The truncated size/security requirement was superseded by the full master
+   directive received 2026-12-08 (§14 register below); no remainder is outstanding.
+
+---
+
+## 14. Master register (directive of 2026-12-08, §§2–28)
+
+Consolidated against source, this report, AUDIT.md and emulator evidence.
+Statuses use the directive vocabulary. Nothing below is silently dropped.
+
+| Directive area | Implementation | Observed behaviour | Status |
+| --- | --- | --- | --- |
+| §2 Local engine, no Termux/PC/VPS dependency | Bundled Bun engine `libopencode.so` via foreground service; WebView UI served from engine loopback | Runs standalone on emulator from sideloaded APK | Completed and physically verified (emulator only) |
+| §3 Full OpenCode functionality preserved | Upstream UI/engine unchanged except Android platform layer | Sessions/models/providers are upstream code paths; provider streaming not retested this pass (real provider credentials) | Implemented but not physically verified (this pass) |
+| §4 Terminal: real exec, PTY, signals, resize | `PtyBroker` + `libopencodepty.so`, token-authenticated; EINTR/EAGAIN/wait/close defects fixed 2026-12-08 | Commands execute, Git flow works, prompt `~/workspace $`; long-running/interactive apps not exhaustively retested | Completed and physically verified (emulator, core paths) |
+| §4.3 Python/Node/Rust/C/C++ toolchains | Not bundled | `which python3/node/rustc/gcc/cmake` empty (documented §6). W^X at targetSdk 36 blocks exec from writable storage; only APK `lib*.so` executables run — a future on-demand module would have to ship signed `lib*.so` runtimes, hundreds of MB | Blocked by documented technical limitation |
+| §5/6 Workspace + Open Project | Terminal workspace via SAF + All-files grant (verified earlier); Open Project now also SAF (2026-12-08) | Both pickers show shared storage; chosen folder becomes cwd/project; persistence/restore verified earlier for terminal | Completed and physically verified (emulator) |
+| §7 Performance, Rust/C++ profiling | No rewrite; native PTY only | Idle PSS measured (§9); no benchmark justifies a Rust/C++ rewrite yet; cold start TotalTime 4586–5083 ms on AVD (contention-dependent) | Partially implemented |
+| §8 Crashes/Preview/clipboard | Clipboard pill fix in tree (AUDIT §4 #16/#22); renderer recovery verified. Preview root cause found 2026-12-08: Pierre's `highlights` backend synchronously compiles wasm on the main thread, refused by Chrome 109 (`WebAssembly.Compile is disallowed on the main thread`); pane stayed blank. Fix in `packages/session-ui/src/pierre/index.ts`: detect the refusal and fall back to Pierre's pure-JS `shiki-js` backend with the OpenCode palette registered as a TextMate theme | Preview reproduced blank, then fixed: file content renders with line numbers, no wasm/theme console errors (`emu-108`). Real-touch long-press opens the clipboard pill with no crash (pid constant); copy/paste content round-trip inconclusive under synthetic timing | Completed and physically verified (emulator, preview + pill open); clipboard round-trip partially implemented |
+| §9 About | Redesign, authentic icons, Raushan identity, no "Custom build" copy | Renders correctly; all 4 links verified opening correct destinations | Implemented but not physically verified — **approval pending explicit user sign-off** |
+| §10 Help Discord+Telegram | Support dialog, authentic icons, web fallback | Both destinations verified | Completed and physically verified (emulator) |
+| §11 Website remote config | GitHub-hosted `website.json`, HTTPS allowlist, cache, offline fallback | Domain change exercised both directions without rebuild | Completed and physically verified (emulator) |
+| §12 Package `ai.opencode.android` | Renamed everywhere (manifest/Gradle/Kotlin/JNI/R8/docs); label stays `OpenCode` | Build + badging verified; update-in-place across the ID change is impossible by Android design (new identity) — documented, not claimed otherwise | Completed and physically verified (build+emulator install) |
+| §13 APK size | No-bytecode engines (−21%), R8/shrink, stripped natives, per-ABI APKs | Measured before/after in §8; emulator runs the x86_64 artifact | Completed and physically verified (build+emulator) |
+| §14 Security/RE resistance | R8 keep-rule obfuscation, stripped symbols, token PTY auth, WebView hardening, scheme allowlist, updater signature+digest checks, `allowBackup=false` | Source/build verified; emulator smoke passes. No Keystore-backed API-key storage (engine `auth.json` in app sandbox only); `MANAGE_EXTERNAL_STORAGE`/`REQUEST_INSTALL_PACKAGES` are broad permissions justified in manifest comments | Partially implemented |
+| §15 Updater | GitHub Releases via `UpdateManager` | Guards implemented; universal-asset selection + real cancel added 2026-12-08; live update E2E not rerun this pass | Implemented but not physically verified |
+| §16 Git | Bundled Git 2.56 + helpers, `GIT_PAGER=cat` | init/add/commit/log/status real in terminal; clone/HTTPS/push not retested this pass | Completed and physically verified (emulator, local ops) |
+| §17 Providers/models | Upstream provider layer untouched | Free-tier models/endpoints not probed this pass; no key required by design for free models | Implemented but not physically verified |
+| §18 MCP/LSP/skills/commands | Upstream features untouched | Not exercised this pass | Implemented but not physically verified |
+| §19 Android compatibility | minSdk 26 / targetSdk 36 | Verified only Android 13 x86_64 emulator; Android 10–12/14/15 + ARM64 hardware unverified | Partially implemented |
+| §20 UI/UX | Upstream UI preserved; Android drawer/dialogs | Responsive on 720×1560 portrait; landscape/external keyboard not reverified this pass | Partially implemented |
+| §21/22 Historical concerns | PTY EINTR/EAGAIN/wait/close fixed; supervisor `restarts` made `@Volatile`; ProGuard updated; filename encoding not re-audited | See §1.2B, §7 | Partially implemented |
+| §23 Perf measurements | Cold start + idle PSS measured on 2 GB AVD | Battery/heavy-load/CPU profiles not measured; no invented numbers | Partially implemented |
+| §24 Docs | This report + AUDIT/README updated; stale "exactly one APK asset" note superseded by universal-asset selection | — | Currently in progress (living document) |
+| §27 Hardware verification | Redmi offline throughout | ARM64 runtime, real-touch clipboard, physical workspace/storage behaviour all pending | Blocked (device unavailable) |
+
+Over-claims corrected in this pass: updater "asset count == 1" assumption
+(which would silently never update a multi-APK release), PTY broker
+"unauthenticated" residual (now token-authenticated), `git log` pager
+failure, and Open Project HOME-bound picker.
+
+---
+
+## 15. Reproduction commands
+
+```powershell
+# Build (both ABIs)
+.\gradlew.bat :app:assembleRelease --no-daemon
+
+# Align + sign
+& "$bt\zipalign.exe" -p -f 4 app-release-unsigned.apk app-release-universal-aligned.apk
+& "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" `
+  --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey `
+  --out app-release-universal-signed.apk app-release-universal-aligned.apk
+
+# Verify
+& "$bt\aapt.exe" dump badging app-release-universal-signed.apk
+& "$bt\apksigner.bat" verify --print-certs app-release-universal-signed.apk
+
+# Terminal API (emulator)
+adb root; adb forward tcp:4096 tcp:4096
+# read OPENCODE_PASSWORD from /proc/$(pidof libopencode.so)/environ
+```

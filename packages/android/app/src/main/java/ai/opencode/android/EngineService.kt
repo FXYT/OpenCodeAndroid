@@ -1,0 +1,537 @@
+﻿package ai.opencode.android
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.util.Log
+import java.io.File
+import java.io.InputStream
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
+
+/**
+ * Runs the bundled OpenCode engine (`libopencode.so`, a bionic ELF produced by
+ * `bun build --compile --target=bun-linux-aarch64-android`) as a child of this
+ * app process, hosting the original web UI on a loopback port.
+ *
+ * Android 10+ only ever executes executables shipped inside the app's
+ * `nativeLibraryDir`, which is why the engine ships under a JNI library name:
+ * the file is a normal ELF; the installer merely extracts it into a directory
+ * the kernel will execute from.
+ */
+class EngineService : Service() {
+    /** Engine state shared with MainActivity and the JS bridge in the same process. */
+    object State {
+        /** URL the engine printed, and the token the process was spawned with. */
+        @Volatile var baseurl: String? = null
+        @Volatile var password: String? = null
+        /** Fired from the supervisor thread when the engine exits unprompted. */
+        @Volatile var onEngineDead: (() -> Unit)? = null
+        val lock = ReentrantLock()
+        val passwordReady = lock.newCondition()
+        fun set(url: String?, token: String?) {
+            lock.withLock {
+                baseurl = url
+                password = token
+                passwordReady.signalAll()
+            }
+        }
+    }
+
+    private lateinit var workspace: File
+    private lateinit var data: File
+    private lateinit var cache: File
+    private lateinit var config: File
+    private lateinit var gitbin: File
+    private lateinit var gitconfig: File
+    private lateinit var cacert: File
+    private lateinit var handlerThread: HandlerThread
+    private lateinit var handler: Handler
+    private lateinit var broker: PtyBroker
+    private val stopped = AtomicBoolean(false)
+    /** Guards engine spawning: one engine at a time, ever. */
+    private val spawnLock = ReentrantLock()
+    private val engine = AtomicReference<Process?>(null)
+    // Written by onStartCommand (main thread) and the watch thread: volatile
+    // so the user-driven retry reset is visible across both.
+    @Volatile
+    private var restarts = 0
+    /** Notification status word: starting | running | restarting | stopping. */
+    @Volatile
+    private var enginePhase = PHASE_STARTING
+    /** User-held partial wake lock from the notification toggle; null when off. */
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // A started background service is stopped when Android considers the
+        // app idle, which killed live terminals as soon as the user opened
+        // system settings. The engine is the app's active work, so it runs in
+        // the foreground for as long as the task lives.
+        startAsForeground()
+        val storage = getExternalFilesDir(null) ?: getFilesDir()
+        data = File(storage, "data").apply { mkdirs() }
+        workspace = File(storage, "workspace").apply { mkdirs() }
+        cache = File(cacheDir, "opencode").apply { mkdirs() }
+        config = File(getFilesDir(), "config").apply { mkdirs() }
+        stageGitSupport()
+        // Interactive shells source this after the login profile, so the short
+        // prompt survives /system/bin/sh -l and stays consistent across tools.
+        // mksh does not expand bash-style \w, so the prompt calls a small
+        // function that prints HOME as ~ on every prompt.
+        File(getFilesDir(), "terminal.sh").writeText(
+            """__oc_prompt() {
+  case "${'$'}PWD" in
+    "${'$'}HOME") printf '~' ;;
+    "${'$'}HOME"/*) printf '~/%s' "${'$'}{PWD#"${'$'}HOME"/}" ;;
+    *) printf '%s' "${'$'}PWD" ;;
+  esac
+}
+PS1='${'$'}(__oc_prompt) ${'$'} '
+export PS1
+""",
+        )
+
+        handlerThread = HandlerThread("opencode-engine-supervisor").apply { start() }
+        handler = Handler(handlerThread.looper)
+        // New instance per service start: stop() below is also per lifetime.
+        broker = PtyBroker()
+        broker.onSessionsChanged = { refreshNotification() }
+        // Spawning a 200 MB executable can take seconds on slow or cold
+        // devices. Keep it off the service main thread so Android never sees a
+        // blocked service while the engine process is being created.
+        handler.post { spawnEngine() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Notification actions arrive as start commands with an action string.
+        when (intent?.action) {
+            ACTION_EXIT -> {
+                shutdownFromNotification()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_WAKELOCK -> {
+                toggleWakeLock()
+                return START_NOT_STICKY
+            }
+        }
+        // Extra launches never duplicate while the engine is up. When it is
+        // down, a foreground return is a user-driven retry: the supervisor's
+        // crash budget must not leave the app permanently engine-less until
+        // the service itself is recreated.
+        if (!stopped.get() && engine.get() == null) {
+            restarts = 0
+            handler.post { spawnEngine() }
+        }
+        // NOT_STICKY: a restarted dead engine with no attached UI is a worse
+        // outcome than losing the process; a fresh app launch respawns it.
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swipe-away closes OpenCode the way a terminal exiting the CLI does:
+        // tear the engine down cleanly instead of leaving an orphaned child
+        // behind a dead task.
+        Log.i(TAG, "task removed; stopping engine")
+        stopped.set(true)
+        handler.removeCallbacksAndMessages(null)
+        broker.stop()
+        killEngine()
+        releaseWakeLock()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        stopped.set(true)
+        handler.removeCallbacksAndMessages(null)
+        broker.stop()
+        killEngine()
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    /**
+     * Shows the ongoing engine notification. On Android 13+ a denied
+     * notification permission hides it from the drawer but does not prevent
+     * the foreground service; Android still lists the app as active.
+     */
+    private fun startAsForeground() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(
+            NotificationChannel(
+                FGS_CHANNEL,
+                getString(R.string.engine_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = getString(R.string.engine_channel_description)
+                setShowBadge(false)
+            },
+        )
+        startForeground(FGS_NOTIFICATION_ID, buildNotification())
+    }
+
+    /**
+     * The ongoing control-panel notification: app name, live engine status with
+     * the active terminal count, and working Exit / wake-lock actions. Rebuilt
+     * whenever phase, session count, or wake-lock state changes.
+     */
+    private fun buildNotification(): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val exit = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, EngineService::class.java).setAction(ACTION_EXIT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val wake = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, EngineService::class.java).setAction(ACTION_TOGGLE_WAKELOCK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val status = when {
+            stopped.get() -> getString(R.string.engine_status_stopping)
+            enginePhase == PHASE_RUNNING -> getString(R.string.engine_status_running)
+            enginePhase == PHASE_RESTARTING -> getString(R.string.engine_status_restarting)
+            else -> getString(R.string.engine_status_starting)
+        }
+        val sessions = if (::broker.isInitialized) broker.sessionCount() else 0
+        val detail = if (sessions == 0) {
+            getString(R.string.engine_no_terminals)
+        } else {
+            resources.getQuantityString(R.plurals.engine_terminals_count, sessions, sessions)
+        }
+        val wakeLabel = if (wakeLock?.isHeld == true) {
+            R.string.engine_action_wake_release
+        } else {
+            R.string.engine_action_wake_acquire
+        }
+        return Notification.Builder(this, FGS_CHANNEL)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("$status · $detail")
+            .setSmallIcon(R.drawable.ic_stat_opencode)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(Notification.Action.Builder(null, getString(wakeLabel), wake).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.engine_action_exit), exit).build())
+            .build()
+    }
+
+    /** Reposts the panel with current status; safe to call from any thread. */
+    private fun refreshNotification() {
+        if (stopped.get()) return
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(FGS_NOTIFICATION_ID, buildNotification())
+        }
+    }
+
+    /** Acquires/releases the user-controlled partial wake lock from the notification. */
+    private fun toggleWakeLock() {
+        val manager = getSystemService(PowerManager::class.java) ?: return
+        val lock = wakeLock ?: manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenCode:engine").apply {
+            setReferenceCounted(false)
+        }
+        wakeLock = lock
+        if (lock.isHeld) {
+            lock.release()
+            Log.i(TAG, "wake lock released from notification")
+        } else {
+            lock.acquire()
+            Log.i(TAG, "wake lock acquired from notification")
+        }
+        refreshNotification()
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    /**
+     * Notification Exit: the same graceful teardown as swipe-away (broker stop
+     * kills PTY children, engine child destroyed, wake lock released, service
+     * and notification removed), run on the supervisor thread because
+     * killEngine() can wait seconds for the child to die.
+     */
+    private fun shutdownFromNotification() {
+        if (stopped.get()) return
+        stopped.set(true)
+        enginePhase = PHASE_STOPPING
+        Log.i(TAG, "exit requested from notification; stopping engine")
+        handler.post {
+            broker.stop()
+            killEngine()
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            // The UI shares this process: leaving it alive would strand a
+            // frozen terminal over a dead engine (the activity never
+            // re-runs onCreate, so nothing respawns the service). Exit the
+            // process like Termux's EXIT; a fresh launch cold-starts cleanly
+            // with all on-disk session data intact.
+            runCatching { MainActivity.instance?.finishAffinity() }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    /**
+     * Prepares Git's runtime support files before the engine spawns.
+     *
+     * Git normally finds its configuration, certificates, and helper programs
+     * under distributor-owned paths (/etc, /usr/...) that nothing installs on
+     * Android, so everything here is staged into the app's own files directory
+     * and fed to Git through environment variables.
+     */
+    private fun stageGitSupport() {
+        // A default identity in the SYSTEM config scope. A fresh device has no
+        // ~/.gitconfig, so `git commit` would refuse without this; using the
+        // lowest-precedence scope keeps any repository-level or user-level
+        // configuration in charge once it exists (`git config --global` via the
+        // shell tool writes to HOME, which overrides this).
+        gitconfig = File(getFilesDir(), "gitconfig-system")
+        gitconfig.writeText("[user]\n    name = OpenCode\n    email = opencode@localhost\n")
+        // Mozilla's CA bundle for HTTPS remotes: libcurl, built with mbedTLS,
+        // has no certificate search path of its own and Git passes this file
+        // through as CURLOPT_CAINFO.
+        cacert = File(getFilesDir(), "cacert.pem")
+        assets.open("cacert.pem").use { source -> cacert.outputStream().use { source.copyTo(it) } }
+        // Git resolves POSIX-named programs (`git`, `git-remote-https`) only by
+        // exact name, but Android 10+ executes files exclusively from
+        // nativeLibraryDir, where package extraction forces `lib*.so` names.
+        // Symlink each library into a bin directory under the name Git looks
+        // up: the kernel resolves the symlink to the executable file, PATH and
+        // GIT_EXEC_PATH point the engine (and every Git child) here, and the
+        // four remote-scheme names share one helper binary because
+        // git-remote-http dispatches on the remote URL, not on argv[0].
+        gitbin = File(getFilesDir(), "bin").apply { mkdirs() }
+        linkGitBin("git", "libgit.so")
+        for (scheme in listOf("http", "https", "ftp", "ftps")) {
+            linkGitBin("git-remote-$scheme", "libgitremote.so")
+        }
+    }
+
+    /**
+     * Writes the system DNS servers where the bundled Git can find them.
+     *
+     * Git's libc is musl, which resolves through /etc/resolv.conf -- a file
+     * Android does not have. Without nameservers musl falls back to
+     * 127.0.0.1:53, where nothing listens, and every HTTPS clone fails with
+     * "Could not resolve host". The engine environment points musl at this
+     * file through OPENCODE_RESOLV_CONF; bionic clients (the WebView, the
+     * engine itself) use Android's own resolver and are unaffected.
+     */
+    private fun stageResolvConf(): String {
+        val file = File(getFilesDir(), "resolv.conf")
+        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val dns = connectivity.activeNetwork
+            ?.let(connectivity::getLinkProperties)
+            ?.dnsServers
+            .orEmpty()
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+        // No servers (airplane mode mid-spawn) keeps the previous file: a
+        // stale resolver still beats musl's 127.0.0.1 fallback.
+        if (dns.isNotEmpty()) file.writeText(dns.joinToString("") { "nameserver $it\n" })
+        return file.absolutePath
+    }
+
+    /** Creates one `bin/<name>` symlink pointing into nativeLibraryDir. */
+    private fun linkGitBin(name: String, library: String) {
+        val link = File(gitbin, name)
+        // Re-point the link whenever its target differs. An install or in-app
+        // update can move the package root -- Android assigns each installation
+        // a randomized /data/app directory, so the previous symlink goes
+        // dangling and `sh:`-resolved exec fails with "inaccessible or not
+        // found" (rc 127). A dangling link is still a real directory entry, so
+        // only comparing the resolved target catches this; a NOFOLLOW existence
+        // check on a stale entry would wrongly skip the refresh on every boot.
+        val target = File(applicationInfo.nativeLibraryDir, library).absolutePath
+        // readlink on a missing, or non-symlink, entry raises ENOENT/EINVAL.
+        val current = try {
+            Os.readlink(link.absolutePath)
+        } catch (_: ErrnoException) {
+            null
+        }
+        if (current == target) return
+        // Clean up either a stale link or leftover residue, then re-create.
+        link.delete()
+        Os.symlink(target, link.absolutePath)
+    }
+
+    /** Boots and supervises the engine: on exit it backoff-respawns (budget 5). */
+    private fun spawnEngine() {
+        if (stopped.get()) return
+        spawnLock.withLock {
+            if (stopped.get() || engine.get() != null) return
+            val binary = File(applicationInfo.nativeLibraryDir, ENGINE_LIBRARY_NAME)
+            if (!binary.exists()) {
+                Log.e(TAG, "engine binary missing at ${binary.absolutePath}")
+                State.set(null, null)
+                return
+            }
+            val home = data.absolutePath
+            // A fresh secret per engine lifetime; clients fetch it from the
+            // service through the bridge, never over the network.
+            val token = newToken()
+            val environment = mapOf(
+                "HOME" to home,
+                "XDG_DATA_HOME" to home,
+                "XDG_CACHE_HOME" to cache.absolutePath,
+                "XDG_CONFIG_HOME" to config.absolutePath,
+                "TMPDIR" to cacheDir.absolutePath,
+                "PATH" to "${gitbin.absolutePath}:/system/bin:/system/xbin",
+                "LANG" to "C.UTF-8",
+                "GIT_EXEC_PATH" to gitbin.absolutePath,
+                "GIT_CONFIG_SYSTEM" to gitconfig.absolutePath,
+                "GIT_SSL_CAINFO" to cacert.absolutePath,
+                // No `less` exists on Android; without this `git log` dies with
+                // "unable to execute pager 'less'" in the terminal.
+                "GIT_PAGER" to "cat",
+                "PAGER" to "cat",
+                "OPENCODE_RESOLV_CONF" to stageResolvConf(),
+                "OPENCODE_ANDROID_PTY_BROKER" to broker.address(),
+                "OPENCODE_ANDROID_PTY_BROKER_TOKEN" to broker.token(),
+                "OPENCODE_ANDROID_TERMINAL_WORKSPACE_FILE" to File(getFilesDir(), "terminal-workspace").absolutePath,
+                "OPENCODE_ANDROID_TERMINAL_ENV" to File(getFilesDir(), "terminal.sh").absolutePath,
+                "OPENCODE_PASSWORD" to token,
+                "OPENCODE_DISABLE_UPDATE_CHECK" to "1",
+            )
+            val builder = ProcessBuilder(listOf(binary.absolutePath, "serve", "--hostname", LOOPBACK_HOST))
+                .directory(workspace)
+                .redirectErrorStream(false)
+            builder.environment().clear()
+            builder.environment().putAll(environment)
+            val spawnAttempt = try {
+                builder.start()
+            } catch (exception: Exception) {
+                Log.e(TAG, "engine spawn failed", exception)
+                State.set(null, null)
+                return
+            }
+            engine.set(spawnAttempt)
+            // The stdout drain copies the password out of State when the bind
+            // line arrives; publish it before the engine can print anything.
+            State.set(null, token)
+            thread(name = "opencode-engine-stdout") { drainLogs(spawnAttempt.inputStream) }
+            thread(name = "opencode-engine-stderr") { drainLogs(spawnAttempt.errorStream) }
+            watching(spawnAttempt)
+            enginePhase = PHASE_RUNNING
+            refreshNotification()
+            Log.i(TAG, "engine spawned")
+        }
+    }
+
+    /** Publishes the URL/token into State once the engine prints its bind line. */
+    private fun drainLogs(stream: InputStream) {
+        try {
+            val reader = stream.bufferedReader(Charsets.UTF_8)
+            reader.forEachLine { line ->
+                Log.d(TAG, "engine: $line")
+                // Serve prints `server listening on http://127.0.0.1:PORT`; the
+                // password never has to be parsed because it was set in the env.
+                LISTENING_REGEX.find(line)?.let { State.set(it.groupValues[1], State.password) }
+            }
+        } catch (caught: Throwable) {
+            Log.d(TAG, "engine stream closed", caught)
+        }
+    }
+
+    private fun watching(process: Process) {
+        thread(name = "opencode-engine-watch") {
+            val started = SystemClock.uptimeMillis()
+            val code = runCatching { process.waitFor() }.getOrDefault(-1)
+            engine.compareAndSet(process, null)
+            if (stopped.get()) return@thread
+            Log.w(TAG, "engine exited code=$code")
+            enginePhase = PHASE_RESTARTING
+            refreshNotification()
+            State.set(null, null)
+            // Lets a hosting Activity re-run its sync poll; the supervisor's own
+            // backoff respawn already covers crashes that did not take the
+            // service down with the engine.
+            State.onEngineDead?.invoke()
+            // A run that survived this long is not a crash loop: start the
+            // budget fresh so a later unrelated crash still gets retries.
+            if (SystemClock.uptimeMillis() - started > STABLE_ENGINE_MS) restarts = 0
+            restarts += 1
+            if (restarts > 5) {
+                Log.e(TAG, "engine restart budget exhausted; giving up")
+                enginePhase = PHASE_STARTING
+                refreshNotification()
+                return@thread
+            }
+            val delay = 1000L shl minOf(restarts - 1, 4)
+            handler.postDelayed({ spawnEngine() }, delay)
+        }
+    }
+
+    private fun killEngine() {
+        val process = engine.getAndSet(null) ?: return
+        try {
+            process.destroy()
+        } catch (_: Exception) {}
+        try {
+            if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+            }
+        } catch (_: InterruptedException) {}
+    }
+
+    private fun newToken(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP or android.util.Base64.URL_SAFE).trimEnd('=')
+    }
+
+    companion object {
+        private const val TAG = "OpenCodeEngine"
+        /** A run this long clears the crash budget instead of counting toward it. */
+        private const val STABLE_ENGINE_MS = 60_000L
+        /** Ongoing engine notification; separate from the page's notify channel. */
+        private const val FGS_CHANNEL = "opencode-engine"
+        private const val FGS_NOTIFICATION_ID = 1
+        const val ACTION_EXIT = "ai.opencode.android.action.EXIT"
+        const val ACTION_TOGGLE_WAKELOCK = "ai.opencode.android.action.TOGGLE_WAKELOCK"
+        private const val PHASE_STARTING = "starting"
+        private const val PHASE_RUNNING = "running"
+        private const val PHASE_RESTARTING = "restarting"
+        private const val PHASE_STOPPING = "stopping"
+        const val ENGINE_LIBRARY_NAME = "libopencode.so"
+        const val LOOPBACK_HOST = "127.0.0.1"
+        val LISTENING_REGEX = Regex("""server listening on (\S+)""")
+
+        fun start(context: Context) {
+            // onCreate promotes the service immediately; Android requires the
+            // promotion to happen within five seconds of this call.
+            context.startForegroundService(Intent(context, EngineService::class.java))
+        }
+    }
+}

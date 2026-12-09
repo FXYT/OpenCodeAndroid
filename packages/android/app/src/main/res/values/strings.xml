@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenCode</string>
+    <!-- Official copy: packages/app i18n "error.page.description.localServerStartup". -->
+    <string name="splash_failed">An error occurred while starting the local server.</string>
+    <string name="notification_channel_name">OpenCode</string>
+    <!-- Ongoing notification for the engine foreground service. -->
+    <string name="engine_channel_name">Engine</string>
+    <string name="engine_channel_description">Keeps the local engine and terminal sessions running while the app is in the background.</string>
+    <string name="engine_notification_title">OpenCode is running</string>
+    <string name="engine_notification_text">Engine and terminal sessions stay active in the background.</string>
+    <!-- Engine notification control panel (status line + actions). -->
+    <string name="engine_status_starting">Starting engine</string>
+    <string name="engine_status_running">Engine running</string>
+    <string name="engine_status_restarting">Engine restarting</string>
+    <string name="engine_status_stopping">Stopping engine</string>
+    <string name="engine_no_terminals">No active terminals</string>
+    <plurals name="engine_terminals_count">
+        <item quantity="one">%1$d active terminal</item>
+        <item quantity="other">%1$d active terminals</item>
+    </plurals>
+    <string name="engine_action_exit">Exit</string>
+    <string name="engine_action_wake_acquire">Acquire wake lock</string>
+    <string name="engine_action_wake_release">Release wake lock</string>
+    <!-- Download and clipboard toasts from the JS bridge (blob:/data: downloads,
+         terminal Copy/Paste): the page's own i18n cannot reach these. -->
+    <string name="download_saved">Saved %1$s to Downloads</string>
+    <string name="download_failed">Could not save the download</string>
+</resources>

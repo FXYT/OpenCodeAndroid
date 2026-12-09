@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The official Splash mark (packages/ui src/components/logo.tsx, viewBox
+     0 0 80 100): inner square in the icon-base color, outer frame in the
+     icon-strong-base color. Fill colors come from the official light/dark
+     theme values through the splash_icon_* color resources. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="80dp"
+    android:viewportWidth="80"
+    android:viewportHeight="100">
+    <path
+        android:pathData="M60,80H20V40H60V80Z"
+        android:fillColor="@color/splash_icon_base" />
+    <path
+        android:pathData="M60,20H20V80H60V20ZM80,100H0V0H80V100Z"
+        android:fillType="evenOdd"
+        android:fillColor="@color/splash_icon_strong_base" />
+</vector>

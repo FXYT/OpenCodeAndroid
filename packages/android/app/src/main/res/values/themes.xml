@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.OpenCode" parent="@android:style/Theme.Material.NoActionBar">
+        <!-- Official deep background (v2-background-bg-deep): no black flash
+             before the splash renders. -->
+        <item name="android:windowBackground">@color/splash_bg</item>
+    </style>
+</resources>

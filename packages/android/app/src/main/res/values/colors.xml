@@ -1,0 +1,11 @@
+<?xml version="1.1" encoding="utf-8"?>
+<resources>
+    <!-- Official palette: packages/app public/favicon-v3.svg background,
+         packages/ui theme.css light values (icon-base/strong-base), and the
+         v2 background tokens (grey-100 deep light / grey-1200 deep dark). -->
+    <color name="ic_launcher_background">#131010</color>
+    <color name="splash_bg">#fafafaff</color>
+    <color name="splash_icon_base">#8f8f8f</color>
+    <color name="splash_icon_strong_base">#171717</color>
+    <color name="splash_text">#161616ff</color>
+</resources>
