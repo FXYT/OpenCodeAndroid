@@ -473,14 +473,14 @@ New UI files: `help/support-dialog.tsx`, `help/support-dialog.css`,
 | Website remote config | **COMPLETED AND VERIFIED** | both directions, no rebuild |
 | Package rename | **COMPLETED AND VERIFIED (build)** | no stale `com.fx.opencode` in app sources |
 | Per-ABI builds | **COMPLETED AND VERIFIED (build)** | arm64 + x86_64 signed |
-| Updater guards | **IMPLEMENTED TESTING PENDING** | prior T20 flow passed; new guards not E2E |
+| Updater guards | **COMPLETED AND VERIFIED (emulator)** | live E2E 2.2.3→2.3.0 and 2.3.0→2.3.1; see §16 |
 | Physical Redmi verification | **BLOCKED** | USB offline |
 | ARM64 runtime verification | **BLOCKED** | no device attached |
 | Universal APK emulator install | **BLOCKED** | 223 MB install broken pipe; 175.9 MB not re-attempted |
 | Python/Node/Rust/C++ toolchains | **NOT STARTED** | W^X + size; documented |
 | Git toolchain | **COMPLETED AND VERIFIED (emulator)** | init/add/commit/log/status in terminal; HTTPS clone not retested this pass |
 | Open Project picker | **COMPLETED AND VERIFIED (emulator)** | native SAF picker replaces HOME-bound server dialog; Documents added as project |
-| Updater asset selection + cancel | **IMPLEMENTED, TESTING PENDING** | universal-asset selection for multi-APK releases; real disconnect-on-cancel (no contract cancel status, emits terminal error) |
+| Updater asset selection + cancel | **COMPLETED AND VERIFIED (emulator)** | universal-asset selection proven live against the multi-APK 2.3.0/2.3.1 releases; real disconnect-on-cancel (no contract cancel status, emits terminal error) |
 | Keystore-backed API keys | **NOT STARTED** | app-private storage only |
 | PTY broker authentication | **COMPLETED AND VERIFIED** | per-process token, terminal spawns on new build |
 | APK size optimization | **COMPLETED AND VERIFIED (build+emulator)** | −21% all artifacts; no-bytecode engines both ABIs |
@@ -531,7 +531,7 @@ Statuses use the directive vocabulary. Nothing below is silently dropped.
 | §12 Package `ai.opencode.android` | Renamed everywhere (manifest/Gradle/Kotlin/JNI/R8/docs); label stays `OpenCode` | Build + badging verified; update-in-place across the ID change is impossible by Android design (new identity) — documented, not claimed otherwise | Completed and physically verified (build+emulator install) |
 | §13 APK size | No-bytecode engines (−21%), R8/shrink, stripped natives, per-ABI APKs | Measured before/after in §8; emulator runs the x86_64 artifact | Completed and physically verified (build+emulator) |
 | §14 Security/RE resistance | R8 keep-rule obfuscation, stripped symbols, token PTY auth, WebView hardening, scheme allowlist, updater signature+digest checks, `allowBackup=false` | Source/build verified; emulator smoke passes. No Keystore-backed API-key storage (engine `auth.json` in app sandbox only); `MANAGE_EXTERNAL_STORAGE`/`REQUEST_INSTALL_PACKAGES` are broad permissions justified in manifest comments | Partially implemented |
-| §15 Updater | GitHub Releases via `UpdateManager` | Guards implemented; universal-asset selection + real cancel added 2026-12-08; live update E2E not rerun this pass | Implemented but not physically verified |
+| §15 Updater | GitHub Releases via `UpdateManager` | Live E2E completed 2026-12-09 on both legs (2.2.3→2.3.0 baseline, then 2.3.0→2.3.1): discovery, download, SHA-256 + signature + version guards, PackageInstaller update, data preserved (§16) | Completed and physically verified (emulator) |
 | §16 Git | Bundled Git 2.56 + helpers, `GIT_PAGER=cat` | init/add/commit/log/status real in terminal; clone/HTTPS/push not retested this pass | Completed and physically verified (emulator, local ops) |
 | §17 Providers/models | Upstream provider layer untouched | Free-tier models/endpoints not probed this pass; no key required by design for free models | Implemented but not physically verified |
 | §18 MCP/LSP/skills/commands | Upstream features untouched | Not exercised this pass | Implemented but not physically verified |
@@ -569,3 +569,98 @@ failure, and Open Project HOME-bound picker.
 adb root; adb forward tcp:4096 tcp:4096
 # read OPENCODE_PASSWORD from /proc/$(pidof libopencode.so)/environ
 ```
+
+---
+
+## 16. 2.3.1 patch record (2026-12-09)
+
+Version `2.3.1` (`versionCode 7`), commit `ee8e3a3`, built and published by
+[workflow run 48260305522](https://github.com/FXYT/OpenCodeAndroid/actions/runs/48260305522)
+(success) at `2026-12-09T08:28:22Z`:
+[release 2.3.1](https://github.com/FXYT/OpenCodeAndroid/releases/tag/2.3.1).
+
+| Asset | Bytes | SHA-256 |
+| --- | --- | --- |
+| `OpenCode-2.3.1-universal.apk` | 175,905,115 | `02462945252dda1c656d647ea7f54d2dee80e005a5d84b376d555a554c279af9` |
+| `OpenCode-2.3.1-x86_64.apk` | 89,434,096 | `e5053886d9e4d149d22e9bbd8f5b4792928d1dfad5740040feeed7fe7e8a7f87` |
+| `OpenCode-2.3.1-arm64-v8a.apk` | 86,669,311 | `81834ccd127eb22057ed5eb6ead36f7ab8963271f4fd9d56070e5e6e58898a2f` |
+
+`SHA256SUMS.txt` (attached to the release) covers all three. Locally
+re-verified after download: universal hash matches `SHA256SUMS.txt` and the
+GitHub asset digest; `apksigner verify` certificate SHA-256
+`32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450`; badging
+`ai.opencode.android`, `versionCode='7'`, `versionName='2.3.1'`, minSdk 26,
+targetSdk 36. Universal is 4,096 B smaller than 2.3.0 (removed CSS fallback);
+no features removed.
+
+### 16.1 Inline-code fix (WebView 109)
+
+Root cause carried from 2.3.0 triage: the `chrome109` CSS target lowered
+`color-mix()` to `background: var(--v2-text-text-base)` (solid #fafafa), so
+inline code was invisible on stock Android 13 WebView. Fix:
+`--v2-background-bg-inline-code` token (`--v2-alpha-dark-8` light /
+`--v2-alpha-light-8` dark) used directly by
+`packages/session-ui/src/components/markdown.css`; verified in compiled CSS
+(fallback-free `background: var(--v2-background-bg-inline-code)`) and on the
+shipping build: `preview-smoke.md` inline code computes to
+`rgba(255, 255, 255, 0.08)` background vs `rgb(250, 250, 250)` text
+(`upd-39.png`).
+
+### 16.2 Android update-dialog copy
+
+2.3.0's UI showed the desktop "Move from Beta to Stable … disk image" dialog
+for Android updates (`upd-28.png`, reproduced live during the E2E below).
+`packages/gui-plugins/src/updater/actions.tsx` now branches on
+`ctx.app.platform !== "desktop" && ctx.app.packaged` to Android copy
+("Update available — Download OpenCode {{version}} now. Android will ask you
+to install it, and your sessions and settings are kept."). Verified on the
+shipping 2.3.1 UI by dispatching the same `opencode-android-update`
+`download-required` event the shell sends (`upd-40.png`); desktop copy and
+behaviour unchanged. `packages/plugin` icon catalog regenerated
+(`instagram`, `opencode`, `telegram` were missing from the shipped snapshot).
+
+### 16.3 Updater E2E — 2.3.0 → 2.3.1 (emulator, CI artifact)
+
+Settings → Preferences → Updates → Check now on the installed 2.3.0
+discovered 2.3.1 (`upd-28.png`); Download fetched exactly 175,905,115 B to
+`cache/opencode-2.3.1.apk` (in-app SHA-256/signature/version guards passed);
+Android's PackageInstaller asked "Do you want to update this app?"
+(`upd-32.png`; the one-time "allow installs from this source" gate was
+already granted during the 2.2.3→2.3.0 leg). Result: `versionCode=7`,
+`versionName=2.3.1`, `firstInstallTime` preserved (2026-12-03), installed
+`base.apk` SHA-256 byte-identical to the published universal asset
+(`02462945252dda1c656d647ea7f54d2dee80e005a5d84b376d555a554c279af9`).
+The 2.2.3→2.3.0 baseline leg passed earlier the same day (`upd-14`–`upd-21`).
+Data preserved across the update: "Terminal test" workspace/session and tabs
+(`upd-33.png`).
+
+### 16.4 Notification control panel — shipping-build smoke
+
+On the CI 2.3.1 build (Android 13 emulator): collapsed shade shows
+"OpenCode — Engine running · No active terminals" (`notif-01.png`); expanded
+shows **Acquire wake lock** / **Exit** actions (`notif-02.png`).
+Acquire → label flips to "Release wake lock" and `dumpsys power` shows the
+wake lock held (ref count 1) (`notif-03.png`); Release → label flips back and
+ref count 0 (`notif-04.png`). After respawning Terminal 1 (`echo` executed,
+`notif-07.png`) the shade reads "Engine running · 1 active terminal"
+(`notif-09.png`, `notif-10.png`; `android.text` confirmed via
+`dumpsys notification`). **Exit** from the shade stopped app (pid 7845) and
+engine (pid 8023), removed the notification record, and left no zombie entry
+(`notif-11.png`). Cold relaunch respawned cleanly (app 8614, engine 8691,
+notification "Engine running"); after a full emulator restart the app
+relaunched again (3249/3397) with Home, the "Terminal test" session and tabs
+intact (`about-231-home.png`).
+
+### 16.5 About / Help (2.3.1)
+
+Final captures on the shipping build for approval:
+`about-231-top.png` (v2.3.1 chip), `about-231-dev.png` (Raushan developer
+card; GitHub/Telegram/Instagram authentic icons and handles),
+`about-231-project.png` (Technical details: App version 2.3.1 (7), Engine
+2.2.0, Android 13 · API 33, x86_64, WebView 109.0.5414.123), `help-231.png`
+(Discord + Telegram). **Approval status: still awaiting explicit user
+sign-off** — this record does not mark the About design approved.
+
+Unchanged limitations from §13/§14 stand (W^X toolchains, fff, provider
+streaming untested without credentials, no physical ARM64/Redmi verification;
+Redmi remained offline).
