@@ -31,7 +31,7 @@ selection, clipboard, downloads, notifications and in-app updates.
 | | |
 | --- | --- |
 | Package | `ai.opencode.android` |
-| Version | `2.3.0` (`versionCode 6`) |
+| Version | `2.3.1` (`versionCode 7`) |
 | Min / target SDK | 26 / 36 |
 | ABIs | `arm64-v8a`, `x86_64` |
 | Label | **OpenCode** |
@@ -43,9 +43,9 @@ Grab the latest APK from
 
 | Artifact | Use |
 | --- | --- |
-| `OpenCode-2.3.0-universal.apk` | Any device; used by the in-app updater |
-| `OpenCode-2.3.0-arm64-v8a.apk` | Phones/tablets, smallest download |
-| `OpenCode-2.3.0-x86_64.apk` | Emulators and x86 tablets |
+| `OpenCode-2.3.1-universal.apk` | Any device; used by the in-app updater |
+| `OpenCode-2.3.1-arm64-v8a.apk` | Phones/tablets, smallest download |
+| `OpenCode-2.3.1-x86_64.apk` | Emulators and x86 tablets |
 
 Verify downloads against `SHA256SUMS.txt` attached to the same release:
 

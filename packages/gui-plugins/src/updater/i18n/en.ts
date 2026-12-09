@@ -11,6 +11,9 @@ export default {
   "migration.title": "Move from Beta to Stable",
   "migration.description":
     "For now, OpenCode Beta is moving to OpenCode Stable. Download version {{version}}, then install OpenCode from the disk image to continue receiving updates.",
+  "migration.android.title": "Update available",
+  "migration.android.description":
+    "Download OpenCode {{version}} now. Android will ask you to install it, and your sessions and settings are kept.",
   "section.title": "Updates",
   "releaseNotes.title": "Release notes",
   "releaseNotes.description": "Show What's New popups after updates",

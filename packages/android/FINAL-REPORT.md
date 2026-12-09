@@ -1,9 +1,10 @@
-# OpenCode Android 2.3.0 — Terminal, Workspace, Help and About
+# OpenCode Android 2.3.1 — Terminal, Workspace, Help and About
 
-Status report for the overhaul build. Date: 2026-12-08 (size/security pass).
+Status report for the overhaul build. Date: 2026-12-08 (size/security pass);
+2.3.1 patch record in §16.
 
 - Package: `ai.opencode.android` (renamed from `com.fx.opencode`)
-- Version: `2.3.0` (`versionCode 6`)
+- Version: `2.3.1` (`versionCode 7`)
 - Visible label: `OpenCode`
 - minSdk 26, targetSdk 36, compileSdk 36
 - Native ABIs: `arm64-v8a`, `x86_64`

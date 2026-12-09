@@ -22,8 +22,15 @@ export function install(ctx: Context, client: Client) {
     return
   }
 
+  // `download-required` means "confirm the download" on both hosts, but only
+  // the desktop beta moves to a separate stable installer. The Android shell
+  // downloads and installs the APK itself, so it must not mention a disk image.
+  const android = ctx.app.platform !== "desktop" && ctx.app.packaged
+
   ctx.dialogs.open(
-    (dialog) => <DialogStableDownload ctx={ctx} dialog={dialog} version={state.version} download={download} />,
+    (dialog) => (
+      <DialogDownload ctx={ctx} dialog={dialog} version={state.version} android={android} download={download} />
+    ),
     { replace: true },
   )
 }
@@ -73,10 +80,11 @@ function requestFailed(ctx: Context, cause: unknown) {
   })
 }
 
-function DialogStableDownload(props: {
+function DialogDownload(props: {
   ctx: Context
   dialog: DialogHandle
   version: string
+  android: boolean
   download: () => Promise<void>
 }) {
   const ctx = props.ctx
@@ -90,8 +98,10 @@ function DialogStableDownload(props: {
     <Dialog fit>
       <DialogHeader>
         <DialogTitleGroup
-          title={ctx.t("migration.title")}
-          description={ctx.t("migration.description", { version: props.version })}
+          title={ctx.t(props.android ? "migration.android.title" : "migration.title")}
+          description={ctx.t(props.android ? "migration.android.description" : "migration.description", {
+            version: props.version,
+          })}
         />
       </DialogHeader>
       <DialogFooter>
