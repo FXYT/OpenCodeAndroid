@@ -205,9 +205,10 @@ Evidence: `test-screenshots/emu-34-help.png`, `emu-30-help.png`,
   GitHub `FXYT/OpenCodeAndroid`, Telegram `@OpenCodeAndroid`, Instagram
   `@_raushan_yt_`, Website `opencodeandroid.space-z.ai`.
 
-**Approval status: awaiting explicit approval.** Current screenshots (clean,
-search empty): `emu-77-about-top.png`, `emu-78-about-dev.png`,
-`emu-79-about-project.png`. Not marked approved without user sign-off.
+**Approval status: APPROVED by explicit user sign-off (2026-12-09)** on the
+final 2.3.1 captures (`about-231-top.png`, `about-231-dev.png`,
+`about-231-project.png`; see §16.5). Earlier captures:
+`emu-77-about-top.png`, `emu-78-about-dev.png`, `emu-79-about-project.png`.
 
 ---
 
@@ -469,7 +470,7 @@ New UI files: `help/support-dialog.tsx`, `help/support-dialog.css`,
 | Short workspace prompt | **COMPLETED AND VERIFIED** | `~/workspace`, `~/Documents` |
 | Terminal & Workspace picker | **COMPLETED AND VERIFIED** | persist, reset, error state |
 | Help dialog (Discord/Telegram) | **COMPLETED AND VERIFIED** | both links open |
-| About redesign | **IMPLEMENTED, APPROVAL PENDING** | screenshot shown for sign-off |
+| About redesign | **COMPLETED AND VERIFIED (emulator)** | approved by explicit user sign-off 2026-12-09 on final 2.3.1 captures |
 | Website remote config | **COMPLETED AND VERIFIED** | both directions, no rebuild |
 | Package rename | **COMPLETED AND VERIFIED (build)** | no stale `com.fx.opencode` in app sources |
 | Per-ABI builds | **COMPLETED AND VERIFIED (build)** | arm64 + x86_64 signed |
@@ -487,7 +488,7 @@ New UI files: `help/support-dialog.tsx`, `help/support-dialog.css`,
 | WebView/file-access hardening | **IMPLEMENTED, TESTING PENDING (hardware)** | source + emulator smoke (Home/terminal/About/Help work) |
 | R8 minify/shrink | **COMPLETED AND VERIFIED (build+emulator)** | dex 2,169 KB → 95 KB; bridge/JNI keeps verified by running app |
 | Rust/C++ profiling | **NOT STARTED** | no measured justification |
-| About explicit approval | **PENDING** | user sign-off required |
+| About explicit approval | **COMPLETED** | user sign-off recorded 2026-12-09 |
 
 ---
 
@@ -525,7 +526,7 @@ Statuses use the directive vocabulary. Nothing below is silently dropped.
 | §5/6 Workspace + Open Project | Terminal workspace via SAF + All-files grant (verified earlier); Open Project now also SAF (2026-12-08) | Both pickers show shared storage; chosen folder becomes cwd/project; persistence/restore verified earlier for terminal | Completed and physically verified (emulator) |
 | §7 Performance, Rust/C++ profiling | No rewrite; native PTY only | Idle PSS measured (§9); no benchmark justifies a Rust/C++ rewrite yet; cold start TotalTime 4586–5083 ms on AVD (contention-dependent) | Partially implemented |
 | §8 Crashes/Preview/clipboard | Clipboard pill fix in tree (AUDIT §4 #16/#22); renderer recovery verified. Preview root cause found 2026-12-08: Pierre's `highlights` backend synchronously compiles wasm on the main thread, refused by Chrome 109 (`WebAssembly.Compile is disallowed on the main thread`); pane stayed blank. Fix in `packages/session-ui/src/pierre/index.ts`: detect the refusal and fall back to Pierre's pure-JS `shiki-js` backend with the OpenCode palette registered as a TextMate theme | Preview reproduced blank, then fixed: file content renders with line numbers, no wasm/theme console errors (`emu-108`). Real-touch long-press opens the clipboard pill with no crash (pid constant); copy/paste content round-trip inconclusive under synthetic timing | Completed and physically verified (emulator, preview + pill open); clipboard round-trip partially implemented |
-| §9 About | Redesign, authentic icons, Raushan identity, no "Custom build" copy | Renders correctly; all 4 links verified opening correct destinations | Implemented but not physically verified — **approval pending explicit user sign-off** |
+| §9 About | Redesign, authentic icons, Raushan identity, no "Custom build" copy | Renders correctly; all 4 links verified opening correct destinations; final 2.3.1 captures approved by explicit user sign-off 2026-12-09 | Completed and physically verified (emulator) |
 | §10 Help Discord+Telegram | Support dialog, authentic icons, web fallback | Both destinations verified | Completed and physically verified (emulator) |
 | §11 Website remote config | GitHub-hosted `website.json`, HTTPS allowlist, cache, offline fallback | Domain change exercised both directions without rebuild | Completed and physically verified (emulator) |
 | §12 Package `ai.opencode.android` | Renamed everywhere (manifest/Gradle/Kotlin/JNI/R8/docs); label stays `OpenCode` | Build + badging verified; update-in-place across the ID change is impossible by Android design (new identity) — documented, not claimed otherwise | Completed and physically verified (build+emulator install) |
@@ -658,8 +659,8 @@ Final captures on the shipping build for approval:
 card; GitHub/Telegram/Instagram authentic icons and handles),
 `about-231-project.png` (Technical details: App version 2.3.1 (7), Engine
 2.2.0, Android 13 · API 33, x86_64, WebView 109.0.5414.123), `help-231.png`
-(Discord + Telegram). **Approval status: still awaiting explicit user
-sign-off** — this record does not mark the About design approved.
+(Discord + Telegram). **Approval status: APPROVED** — the user explicitly
+approved the About design as-is on these captures (2026-12-09).
 
 Unchanged limitations from §13/§14 stand (W^X toolchains, fff, provider
 streaming untested without credentials, no physical ARM64/Redmi verification;
