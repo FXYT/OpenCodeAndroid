@@ -170,6 +170,12 @@ the bionic loader runs them directly. The full recipe is in the header of
 bun run script/build-git-android.ts        # or: --abi=arm64-v8a / --abi=x86_64
 ```
 
+The repository snapshot already ships these ELFs for both ABIs so a plain
+checkout builds without a host git toolchain. They are pinned in
+[`companions.sha256`](companions.sha256); run `sha256sum -c companions.sha256`
+to verify them, and regenerate with the script above if you change any pinned
+source or compiler version.
+
 `EngineService.stageGitSupport()` then prepares Git's runtime needs at boot:
 the engine env gets `GIT_CONFIG_SYSTEM` (a lowest-precedence default identity
 "OpenCode <opencode@localhost>" so commits work on stock devices — any user
@@ -182,9 +188,11 @@ absent.
 ## Building the APK
 
 Prerequisites: JDK 17+ and an Android SDK (platform 36, build-tools 35+,
-NDK 27+, cmake 3.22.1 — `sdkmanager "cmake;3.22.1"`). The gradle wrapper is
-committed (`gradlew.bat`/`gradlew`, 8.14.3), so no local gradle install is
-needed — the wrapper downloads its distribution on first use.
+NDK 27.0.12077973, cmake 3.22.1 - `sdkmanager "cmake;3.22.1"`). The gradle
+wrapper is committed (`gradlew.bat`/`gradlew`, 8.14.3), so no local gradle
+install is needed - the wrapper downloads its distribution on first use. The
+same chain runs in the repository's
+[`android-release.yml`](../../.github/workflows/android-release.yml) workflow.
 
 ```sh
 cd packages/android

@@ -8,6 +8,7 @@ plugins {
 android {
     namespace = "ai.opencode.android"
     compileSdk = 36
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "ai.opencode.android"

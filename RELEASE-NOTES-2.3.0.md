@@ -1,9 +1,11 @@
 # OpenCode for Android 2.3.0
 
-Release date: 2026-12-08
+Release date: 2026-12-09
 
 This is the public source and binary release of the Android port of OpenCode:
-the official engine and original UI, running fully on-device.
+the official engine and original UI, running fully on-device. The APKs are
+built from the source in this repository by the public
+`.github/workflows/android-release.yml` workflow.
 
 ## Highlights
 
@@ -32,19 +34,23 @@ the official engine and original UI, running fully on-device.
   PTY broker token auth, hardened WebView, HTTPS-only updates with SHA-256 and
   signature verification. Release builds use R8, resource shrinking and
   packaging excludes; the no-bytecode engine saves roughly 21% over the
-  bytecode build. The universal APK is 175.9 MB; per-ABI APKs are 89.4 MB
-  (x86_64) and 86.7 MB (arm64).
+  bytecode build. The universal APK is roughly 176 MB; the per-ABI APKs are
+  roughly 87–90 MB.
 - **In-app updates** — GitHub Releases check, universal-APK selection,
   SHA-256 digest verification, package/signature/version checks and
   `PackageInstaller` installation. App data survives updates.
 
 ## Artifacts
 
-| File | Size (bytes) | SHA-256 |
-| --- | ---: | --- |
-| `OpenCode-2.3.0-universal.apk` | 175901019 | `28ecffa912489972f6a875fceed04f1bfc4929c6a8d1f1d2315a38f3a54af28c` |
-| `OpenCode-2.3.0-x86_64.apk` | 89430000 | `1ad971ac0628ec2bba61c749909a0396bc54c951d7db75b59ab38b4efad3517c` |
-| `OpenCode-2.3.0-arm64-v8a.apk` | 86665215 | `df21df0436af8317d44d3cfd45ba489fc5410e89c4df675fefbe580e99ad83ce` |
+The release attaches:
+
+- `OpenCode-2.3.0-universal.apk` — arm64-v8a + x86_64
+- `OpenCode-2.3.0-arm64-v8a.apk`
+- `OpenCode-2.3.0-x86_64.apk`
+- `SHA256SUMS.txt`
+
+The exact size and SHA-256 of each APK are listed in `SHA256SUMS.txt` and on
+the release's asset list.
 
 Signing certificate SHA-256 (all releases):
 `32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450`
@@ -85,11 +91,11 @@ Signing certificate SHA-256 (all releases):
 ## Verification
 
 `SHA256SUMS.txt` is attached to the release and covers all three APKs. Every
-APK was verified with `apksigner verify` against the certificate above. The
-release was installed and exercised on the API 33 emulator: cold start,
-terminal, Git, workspace picker, Preview, clipboard long-press, notification
-actions (wake lock acquire/release, Exit, cold relaunch) and the in-app
-updater end-to-end. The full evidence register is in
+APK is verified with `apksigner verify` against the certificate above by the
+release workflow. The app was installed and exercised on the API 33 emulator:
+cold start, terminal, Git, workspace picker, Preview, clipboard long-press and
+notification actions (wake lock acquire/release, Exit, cold relaunch). The
+full evidence register is in
 [`packages/android/FINAL-REPORT.md`](packages/android/FINAL-REPORT.md).
 
 ## License

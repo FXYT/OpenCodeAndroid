@@ -19,6 +19,9 @@ test-screenshots/
 # them via script/populate-jni-libs.ts. Never commit 200+ MB ELFs.
 app/src/main/jniLibs/**/libopencode.so
 
+# The small Git/ripgrep companions ARE committed (pinned in companions.sha256)
+# so a plain checkout builds without a host cross-toolchain.
+
 # Signing sidecars are regenerated with each signed APK.
 *.idsig
 

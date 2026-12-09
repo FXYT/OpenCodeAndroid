@@ -133,19 +133,21 @@ bun install --ignore-scripts
 bun run --cwd packages/core fix-node-pty
 
 cd packages/android
-bun run script/build-engine.ts --abi=arm64-v8a   # and/or x86_64
-bun run script/build-rg-android.ts
-bun run script/build-git-android.ts
+bun run script/build-engine.ts   # both ABIs (or --abi=arm64-v8a / --abi=x86_64)
 
-# JDK 17+, Android SDK 36, NDK 27+, CMake 3.22.1
+# JDK 17+, Android SDK 36, NDK 27.0.12077973, CMake 3.22.1
 ./gradlew assembleRelease
 ```
 
 `libopencode.so` is intentionally not committed (it is a ~180 MB build
-artifact per ABI). The scripts above reproduce it deterministically from the
-source in this repository, as they do the hash-pinned `librg.so`, `libgit.so`
-and `libgitremote.so` companions. See
-[`SOURCE-NOTES.md`](SOURCE-NOTES.md) for the source-snapshot contents.
+artifact per ABI); `script/build-engine.ts` compiles it from the source in
+this repository. The `librg.so`, `libgit.so` and `libgitremote.so` companions
+are committed for both ABIs so the build is self-contained, and are pinned in
+[`packages/android/companions.sha256`](packages/android/companions.sha256);
+`script/build-rg-android.ts` and `script/build-git-android.ts` can regenerate
+and re-verify them. The same chain runs in
+[`.github/workflows/android-release.yml`](.github/workflows/android-release.yml).
+See [`SOURCE-NOTES.md`](SOURCE-NOTES.md) for the source-snapshot contents.
 
 Signing: use your own keystore for a fork, and keep it outside the tree.
 In-place updates require the same certificate for every release.

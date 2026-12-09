@@ -20,13 +20,20 @@ this tree.
 | Omitted | Why | How to reproduce |
 | --- | --- | --- |
 | `libopencode.so` | ~180 MB build artifact per ABI; exceeds practical repository size | `bun run script/build-engine.ts --abi=<abi>` |
-| `librg.so`, `libgit.so`, `libgitremote.so` | Regenerable, hash-pinned companion binaries (~24 MB per ABI set) | `bun run script/build-rg-android.ts` and `bun run script/build-git-android.ts` |
 | Console marketing videos (`*.mp4`) | ~42 MB of website media, not used by the Android app | Available in the upstream `sst/opencode` repository |
 | Build outputs, APKs, screenshots, caches | Generated locally | `gradlew assembleRelease` |
 
-All scripts download upstream sources over HTTPS and verify pinned SHA-256
-digests. The engine binary is built from the source in this tree, not
-downloaded prebuilt.
+The small companion executables (`librg.so`, `libgit.so`, `libgitremote.so`)
+are included for both ABIs so that the repository builds without a host
+cross-toolchain. Their SHA-256 values are pinned in
+`packages/android/companions.sha256`; the recipes that regenerate them are
+`packages/android/script/build-rg-android.ts` (official hash-pinned ripgrep
+release) and `packages/android/script/build-git-android.ts` (Git 2.56.0
+cross-compiled from hash-pinned sources).
+
+The engine binary is built from the source in this tree by
+`script/build-engine.ts`, not downloaded prebuilt. The UI is embedded in that
+engine build by the upstream CLI build script.
 
 ## Building
 

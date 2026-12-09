@@ -1,0 +1,133 @@
+name: Android release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release after upload (false keeps it as a draft)
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENCODE_BYTECODE: "0"
+      OPENCODE_CHANNEL: latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build dependencies
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Verify bundled companions
+        working-directory: packages/android
+        run: sha256sum -c companions.sha256
+
+      - name: Install JavaScript dependencies
+        run: |
+          bun install --ignore-scripts
+          bun run --cwd packages/core fix-node-pty
+
+      - name: Build the Android engine (both ABIs)
+        working-directory: packages/android
+        run: bun run script/build-engine.ts
+
+      - name: Build the release APK
+        working-directory: packages/android
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Sign and split APKs
+        working-directory: packages/android
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" universal-aligned.apk
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --out OpenCode-2.3.0-universal.apk universal-aligned.apk
+          python3 script/trim-apk.py OpenCode-2.3.0-universal.apk OpenCode-2.3.0-x86_64-trimmed.apk lib/arm64-v8a/
+          "$BT/zipalign" -p -f 4 OpenCode-2.3.0-x86_64-trimmed.apk x86_64-aligned.apk
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --out OpenCode-2.3.0-x86_64.apk x86_64-aligned.apk
+          python3 script/trim-apk.py OpenCode-2.3.0-universal.apk OpenCode-2.3.0-arm64-v8a-trimmed.apk lib/x86_64/
+          "$BT/zipalign" -p -f 4 OpenCode-2.3.0-arm64-v8a-trimmed.apk arm64-aligned.apk
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --out OpenCode-2.3.0-arm64-v8a.apk arm64-aligned.apk
+          "$BT/apksigner" verify --print-certs OpenCode-2.3.0-universal.apk
+          CERT=$("$BT/apksigner" verify --print-certs OpenCode-2.3.0-universal.apk | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
+          EXPECTED=32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450
+          if [ "$CERT" != "$EXPECTED" ]; then
+            echo "unexpected signing certificate: $CERT (expected $EXPECTED)" >&2
+            exit 1
+          fi
+          "$BT/aapt2" dump badging OpenCode-2.3.0-universal.apk | head -1 | tee badging.txt
+          grep -q "package: name='ai.opencode.android' versionCode='6' versionName='2.3.0'" badging.txt
+          sha256sum OpenCode-2.3.0-universal.apk OpenCode-2.3.0-x86_64.apk OpenCode-2.3.0-arm64-v8a.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+
+      - name: Publish GitHub release
+        working-directory: packages/android
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          TAG=2.3.0
+          { cat ../../RELEASE-NOTES-2.3.0.md; echo; echo '## SHA-256'; echo '```'; cat SHA256SUMS.txt; echo '```'; } > release-body.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" OpenCode-2.3.0-universal.apk OpenCode-2.3.0-x86_64.apk OpenCode-2.3.0-arm64-v8a.apk SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              --draft \
+              --title "OpenCode for Android 2.3.0" \
+              --notes-file release-body.md \
+              --target main
+            gh release upload "$TAG" OpenCode-2.3.0-universal.apk OpenCode-2.3.0-x86_64.apk OpenCode-2.3.0-arm64-v8a.apk SHA256SUMS.txt
+          fi
+          if [ "$PUBLISH" = "true" ]; then
+            gh release edit "$TAG" --draft=false
+          fi
