@@ -28,11 +28,16 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
 import ai.opencode.android.EngineService.Companion.LOOPBACK_HOST
 import org.json.JSONObject
 
@@ -46,6 +51,8 @@ class MainActivity : Activity() {
     private lateinit var container: FrameLayout
     private lateinit var splashLogo: ImageView
     private lateinit var splashError: TextView
+    private lateinit var splashStatus: TextView
+    private lateinit var splashRetry: Button
     private var splashPulse: android.animation.ValueAnimator? = null
     private lateinit var webview: WebView
     private var bridge: Bridge? = null
@@ -130,7 +137,16 @@ class MainActivity : Activity() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var attempts = 0
+    /** Startup state-machine clock: when the current boot attempt began. */
+    private var startupStartedAt = 0L
+    /** True while the authenticated engine health gate runs on a worker thread. */
+    @Volatile private var healthInFlight = false
+    /** Bumped to invalidate a health result from a superseded engine lifetime. */
+    @Volatile private var healthGeneration = 0
+    /** Credentials whose authenticated health check already passed. */
+    @Volatile private var healthReadyFor: Pair<String, String>? = null
+    /** Whether the failed-startup surface (error text + Retry) is currently shown. */
+    private var failedShown = false
     /** Credentials the WebView was last navigated with: edge of a resync. */
     private var lastLoaded: Pair<String, String>? = null
     /** Last committed page route; the dead renderer cannot be asked for it. */
@@ -157,6 +173,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        startupStartedAt = SystemClock.uptimeMillis()
         instance = this
         container = FrameLayout(this)
         setContentView(container)
@@ -183,10 +200,40 @@ class MainActivity : Activity() {
             translationY = 96 * dp
             visibility = View.GONE
         }
-        container.addView(splashError, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        container.addView(
+            splashError,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+        // Startup state surface: plain-language phase under the mark, and a
+        // Retry affordance that only appears after a genuinely failed boot
+        // (health deadline exhausted), never as a bare delay-based error page.
+        splashStatus = TextView(this).apply {
+            text = getString(R.string.splash_starting)
+            textSize = 14f
+            setTextColor(getColor(R.color.splash_text))
+            gravity = Gravity.CENTER
+            translationY = 64 * dp
+        }
+        container.addView(
+            splashStatus,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+        splashRetry = Button(this).apply {
+            text = getString(R.string.splash_retry)
+            translationY = 150 * dp
+            visibility = View.GONE
+            setOnClickListener { retryStartup() }
+        }
+        container.addView(
+            splashRetry,
+            FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
         // The page's notify() (original UI platform layer) posts momentary
         // notifications when sessions finish; SDK 33+ requires the runtime
-        // permission. Only the permanent engine service notification is gone.
+        // permission. The engine foreground-service notification is shown
+        // only while foreground execution is actually required (see
+        // EngineService's foreground policy); update alerts use their own
+        // channel and this same permission.
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), PERMISSION_CODE)
         }
@@ -199,12 +246,19 @@ class MainActivity : Activity() {
         // service start queued before it looks like a blocked service; the
         // engine is only needed once the page begins polling anyway.
         EngineService.start(this)
+        // Daily background update check (inexact alarm; replaced on every
+        // create, and each firing re-arms the next day).
+        UpdateManager.schedulePeriodicCheck(this)
         armSync(250)
     }
 
     override fun onStart() {
         super.onStart()
         foreground = true
+        // The engine service demotes its foreground notification while the
+        // app itself is in front and no terminal/agent work needs it.
+        EngineService.State.activityVisible = true
+        EngineService.State.onVisibilityChanged?.invoke()
         if (splashLogo.visibility == View.VISIBLE) splashPulse?.resume()
         // No-op while the supervisor is healthy. Some OEM power managers (MIUI)
         // stop plain started services when the app idles, which takes the
@@ -227,6 +281,9 @@ class MainActivity : Activity() {
         // unfrozen from the cached-app freezer). syncPoll is a no-op while the
         // page already runs on the live engine.
         if (!rendererDead) armSync(0)
+        // Foreground returns are update-check moments (throttled inside the
+        // manager, so a missed background check still surfaces next open).
+        updateManager.autoCheck()
         if (!awaitingWorkspaceAccess) return
         awaitingWorkspaceAccess = false
         // The user may have toggled All files access in system settings; the
@@ -242,6 +299,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         foreground = false
+        EngineService.State.activityVisible = false
+        EngineService.State.onVisibilityChanged?.invoke()
         // The poll re-arms itself every 250 ms while the engine is not up; an
         // invisible activity must not keep that timer (or this activity) alive.
         handler.removeCallbacks(syncPoll)
@@ -370,11 +429,19 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Loads the WebView once an engine publishes its bind line, and re-navigates
-     * whenever it finds a NEW engine lifetime: a new token means the previous
-     * engine (and its sockets) are gone. Same credentials means the page in
-     * front of the user is already served by the live engine, so the poll
-     * leaves it untouched.
+     * Startup state machine driver. The WebView is navigated ONLY after the
+     * engine for the current credentials passes an authenticated health
+     * check (`GET /api/info`): publishing a bind line is not readiness (the
+     * socket can refuse connections while the engine warms, and a transient
+     * refusal previously stranded the user on Chromium's error page, URL and
+     * all). States as seen by the user:
+     * - STARTING/RESTARTING: splash mark + phase text, WebView hidden.
+     * - READY: health gate passed; navigate immediately.
+     * - RUNNING: same credentials already loaded; poll is a no-op.
+     * - FAILED: health deadline exhausted; error text + Retry, while the
+     *   poll keeps retrying in the background so a slow engine still lands.
+     * A NEW engine lifetime (new token) re-enters the gate; a main-frame
+     * load failure re-enters it too (see EngineWebviewClient).
      */
     private val syncPoll: Runnable = object : Runnable {
         override fun run() {
@@ -383,25 +450,178 @@ class MainActivity : Activity() {
             val password = EngineService.State.password
             if (url != null && password != null) {
                 val fresh = url to password
-                if (fresh != lastLoaded) {
-                    lastLoaded = fresh
-                    loadedOnce = true
-                    bootRetries = 0
-                    splashPulse?.cancel()
-                    splashLogo.visibility = View.GONE
-                    webview.visibility = View.VISIBLE
-                    webview.loadUrl(authUrl(url, password))
+                if (fresh == lastLoaded) return
+                if (fresh == healthReadyFor) {
+                    navigateToEngine(url, password)
+                    return
                 }
+                // Gate in flight for a new lifetime: hide the frozen page
+                // behind the splash instead of leaving a dead UI visible.
+                showSplash(if (loadedOnce) R.string.splash_restarting else R.string.splash_starting)
+                startHealthGate(url, password)
+                handler.postDelayed(this, 500)
                 return
             }
-            attempts += 1
-            // Only the first boot surfaces an error and stops polling; later
-            // syncs keep waiting for engine changes regardless of the budget.
-            if (attempts > 240 && !loadedOnce) {
-                splashError.visibility = View.VISIBLE
-                return
+            // No engine lifetime published (booting, dead, or restarting
+            // under the supervisor's backoff): keep the splash surface up.
+            showSplash(if (loadedOnce) R.string.splash_restarting else R.string.splash_starting)
+            if (loadedOnce) {
+                // A mid-session restart cycle is not a failed boot: restart
+                // the deadline clock so FAILED only ever surfaces on first
+                // startup, and the ready-in log measures this lifetime.
+                startupStartedAt = SystemClock.uptimeMillis()
+            } else if (!failedShown && SystemClock.uptimeMillis() - startupStartedAt > HEALTH_TIMEOUT_MS) {
+                showStartupFailed()
             }
             handler.postDelayed(this, 250)
+        }
+    }
+
+    /** Navigates the WebView onto a health-verified engine lifetime. */
+    private fun navigateToEngine(url: String, password: String) {
+        lastLoaded = url to password
+        loadedOnce = true
+        bootRetries = 0
+        failedShown = false
+        Log.i(TAG, "engine ready in ${SystemClock.uptimeMillis() - startupStartedAt} ms; loading UI")
+        hideSplash()
+        webview.visibility = View.VISIBLE
+        webview.loadUrl(authUrl(url, password))
+    }
+
+    /** Splash over (or instead of) the page: logo, phase text, pulse. */
+    private fun showSplash(statusRes: Int) {
+        splashLogo.visibility = View.VISIBLE
+        splashStatus.setText(statusRes)
+        splashStatus.visibility = View.VISIBLE
+        splashPulse?.resume()
+        container.bringChildToFront(splashLogo)
+        container.bringChildToFront(splashStatus)
+        container.bringChildToFront(splashError)
+        container.bringChildToFront(splashRetry)
+        if (::webview.isInitialized) webview.visibility = View.GONE
+    }
+
+    private fun hideSplash() {
+        splashPulse?.cancel()
+        splashLogo.visibility = View.GONE
+        splashStatus.visibility = View.GONE
+        splashError.visibility = View.GONE
+        splashRetry.visibility = View.GONE
+    }
+
+    /** FAILED surface: keep polling, but tell the user and offer Retry. */
+    private fun showStartupFailed() {
+        failedShown = true
+        splashError.visibility = View.VISIBLE
+        splashRetry.visibility = View.VISIBLE
+        container.bringChildToFront(splashError)
+        container.bringChildToFront(splashRetry)
+    }
+
+    /** User Retry after a failed boot: fresh deadline, fresh supervisor nudge. */
+    private fun retryStartup() {
+        failedShown = false
+        splashError.visibility = View.GONE
+        splashRetry.visibility = View.GONE
+        startupStartedAt = SystemClock.uptimeMillis()
+        healthGeneration += 1
+        healthReadyFor = null
+        lastLoaded = null
+        EngineService.start(this)
+        showSplash(R.string.splash_starting)
+        armSync(0)
+    }
+
+    /**
+     * Authenticated readiness gate for one engine lifetime, on a worker
+     * thread. Ready means `GET /api/info` answers 200 with this lifetime's
+     * credentials; connection refusals, timeouts and 401s are all "not yet"
+     * (a 401 for the just-published token can only be a dying predecessor
+     * still holding the port, which the supervisor is replacing). The gate
+     * abandons itself when the credentials change underneath it.
+     */
+    private fun startHealthGate(url: String, password: String) {
+        if (healthInFlight) return
+        healthInFlight = true
+        val generation = ++healthGeneration
+        val deadline = SystemClock.uptimeMillis() + HEALTH_TIMEOUT_MS
+        thread(name = "opencode-engine-health") {
+            var ready = false
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (generation != healthGeneration) break
+                if (EngineService.State.baseurl != url || EngineService.State.password != password) break
+                if (engineHealthy(url, password)) {
+                    ready = true
+                    break
+                }
+                try {
+                    Thread.sleep(250)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            handler.post {
+                healthInFlight = false
+                if (generation != healthGeneration) return@post
+                if (ready && EngineService.State.baseurl == url && EngineService.State.password == password) {
+                    healthReadyFor = url to password
+                    if (foreground) navigateToEngine(url, password) else armSync(0)
+                    return@post
+                }
+                if (EngineService.State.baseurl == url && EngineService.State.password == password) {
+                    // Same lifetime, still not answering: surface FAILED on
+                    // first boot only, but keep the poll re-arming so late
+                    // readiness still loads.
+                    if (foreground && !loadedOnce) showStartupFailed()
+                }
+                armSync(250)
+            }
+        }
+    }
+
+    /** One authenticated probe; true only on a 200 from this engine lifetime. */
+    private fun engineHealthy(url: String, password: String): Boolean {
+        var connection: HttpURLConnection? = null
+        return try {
+            val credentials = Base64.encodeToString("opencode:$password".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            connection = URL(url.trimEnd('/') + "/api/info").openConnection() as HttpURLConnection
+            connection.connectTimeout = 1500
+            connection.readTimeout = 2500
+            connection.useCaches = false
+            connection.setRequestProperty("Authorization", "Basic $credentials")
+            connection.setRequestProperty("Accept", "application/json")
+            val code = connection.responseCode
+            if (code == 200) {
+                connection.inputStream.use { it.readBytes() }
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /**
+     * A main-frame load failed against the current engine (refused, reset,
+     * or 5xx while it died/restarted beneath the page). Never leave the
+     * WebView's error page up: drop back to the splash state machine, which
+     * re-navigates only after the next engine lifetime passes its health
+     * gate. Subresource failures keep the page and only log.
+     */
+    private fun recoverFromEngineError(reason: String) {
+        handler.post {
+            if (!foreground || !::webview.isInitialized) return@post
+            Log.w(TAG, "main-frame load failed ($reason); re-entering startup gate")
+            lastLoaded = null
+            healthReadyFor = null
+            healthGeneration += 1
+            startupStartedAt = SystemClock.uptimeMillis()
+            showSplash(R.string.splash_restarting)
+            armSync(0)
         }
     }
 
@@ -640,7 +860,18 @@ class MainActivity : Activity() {
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            Log.w(TAG, "resource error ${request.url}: ${error.description}")
+            // The failing URL can carry ?auth_token=; redact before any log.
+            Log.w(TAG, "resource error ${redactAuthToken(request.url.toString())}: ${error.description}")
+            if (request.isForMainFrame && request.url.host == LOOPBACK_HOST && view === webview) {
+                recoverFromEngineError(error.description?.toString() ?: "connection error")
+            }
+        }
+
+        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+            Log.w(TAG, "http error ${errorResponse.statusCode} ${redactAuthToken(request.url.toString())}")
+            if (request.isForMainFrame && request.url.host == LOOPBACK_HOST && view === webview && errorResponse.statusCode >= 500) {
+                recoverFromEngineError("http ${errorResponse.statusCode}")
+            }
         }
     }
 
@@ -835,6 +1066,9 @@ class MainActivity : Activity() {
         private const val MIC_PERMISSION_CODE = 9003
         private const val WORKSPACE_CODE = 9004
         private const val PROJECT_CODE = 9006
+
+        /** Overall budget for one boot attempt to reach authenticated readiness. */
+        private const val HEALTH_TIMEOUT_MS = 120_000L
 
         /** The page-fetch bridge download cap, in bytes (see fetchUnknownScheme). */
         private const val BRIDGE_DOWNLOAD_MAX = 24L * 1024 * 1024

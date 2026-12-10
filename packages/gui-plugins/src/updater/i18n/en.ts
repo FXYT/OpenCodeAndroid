@@ -15,6 +15,8 @@ export default {
   "migration.android.description":
     "Download OpenCode {{version}} now. Android will ask you to install it, and your sessions and settings are kept.",
   "section.title": "Updates",
+  "notifications.title": "Update notifications",
+  "notifications.description": "Notify me when a newer OpenCode Android release is available",
   "releaseNotes.title": "Release notes",
   "releaseNotes.description": "Show What's New popups after updates",
   "check.title": "Check for updates",

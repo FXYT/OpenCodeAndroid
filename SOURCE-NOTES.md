@@ -1,7 +1,7 @@
 # Source snapshot notes
 
 This repository contains the complete source used to build OpenCode for
-Android 2.3.1. It is published as a clean source snapshot rather than the
+Android 2.3.2. It is published as a clean source snapshot rather than the
 full upstream development history: the port tracks `sst/opencode` as a fork,
 and the complete history can be reproduced by cloning upstream and applying
 this tree.

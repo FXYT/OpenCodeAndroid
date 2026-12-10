@@ -18,12 +18,15 @@ import android.system.Os
 import android.util.Log
 import java.io.File
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
+import org.json.JSONObject
 
 /**
  * Runs the bundled OpenCode engine (`libopencode.so`, a bionic ELF produced by
@@ -43,6 +46,10 @@ class EngineService : Service() {
         @Volatile var password: String? = null
         /** Fired from the supervisor thread when the engine exits unprompted. */
         @Volatile var onEngineDead: (() -> Unit)? = null
+        /** True while MainActivity is in front of the user (onStart..onStop). */
+        @Volatile var activityVisible = false
+        /** Fired (on the activity thread) whenever visibility flips. */
+        @Volatile var onVisibilityChanged: (() -> Unit)? = null
         val lock = ReentrantLock()
         val passwordReady = lock.newCondition()
         fun set(url: String?, token: String?) {
@@ -76,7 +83,12 @@ class EngineService : Service() {
     @Volatile
     private var enginePhase = PHASE_STARTING
     /** User-held partial wake lock from the notification toggle; null when off. */
-    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    /** Whether this service instance currently holds foreground status. */
+    @Volatile private var foregroundActive = false
+    private val foregroundLock = Any()
+    /** True while the engine reports an active (busy) agent session. */
+    @Volatile private var sessionsActive = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,6 +124,8 @@ export PS1
 
         handlerThread = HandlerThread("opencode-engine-supervisor").apply { start() }
         handler = Handler(handlerThread.looper)
+        State.onVisibilityChanged = { handler.post { syncForegroundState() } }
+        handler.postDelayed(busyPoll, ACTIVE_POLL_MS)
         // New instance per service start: stop() below is also per lifetime.
         broker = PtyBroker()
         broker.onSessionsChanged = { refreshNotification() }
@@ -162,6 +176,7 @@ export PS1
 
     override fun onDestroy() {
         stopped.set(true)
+        State.onVisibilityChanged = null
         handler.removeCallbacksAndMessages(null)
         broker.stop()
         killEngine()
@@ -171,9 +186,11 @@ export PS1
     }
 
     /**
-     * Shows the ongoing engine notification. On Android 13+ a denied
-     * notification permission hides it from the drawer but does not prevent
-     * the foreground service; Android still lists the app as active.
+     * Creates the channel and promotes immediately: Android requires the
+     * promotion within five seconds of `startForegroundService()`. Whether
+     * the service STAYS foreground is the policy in [syncForegroundState];
+     * on Android 13+ a denied notification permission hides the panel from
+     * the drawer but does not prevent the foreground service.
      */
     private fun startAsForeground() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -187,7 +204,105 @@ export PS1
                 setShowBadge(false)
             },
         )
-        startForeground(FGS_NOTIFICATION_ID, buildNotification())
+        synchronized(foregroundLock) {
+            startForeground(FGS_NOTIFICATION_ID, buildNotification())
+            foregroundActive = true
+        }
+    }
+
+    /**
+     * Foreground policy: the panel (and foreground status) exists only while
+     * foreground execution is genuinely required — a terminal is open, an
+     * agent session is busy, the engine is starting/restarting, the user
+     * holds the wake lock, or the app is backgrounded (where demotion would
+     * let Android kill the engine and live sessions). While the user is in
+     * the app with nothing running in the background, the service demotes
+     * (`STOP_FOREGROUND_REMOVE`): no persistent notification, and the engine
+     * keeps running under the visible activity's importance. Promotion is
+     * re-attempted on every state change, so opening a terminal or an agent
+     * turn bringing work back re-posts the panel with the live count.
+     */
+    private fun syncForegroundState() {
+        if (stopped.get()) return
+        val terminals = if (::broker.isInitialized) broker.sessionCount() else 0
+        val required = terminals > 0 ||
+            sessionsActive ||
+            !State.activityVisible ||
+            enginePhase != PHASE_RUNNING ||
+            wakeLock?.isHeld == true
+        synchronized(foregroundLock) {
+            if (required) {
+                if (foregroundActive) {
+                    runCatching {
+                        getSystemService(NotificationManager::class.java)?.notify(FGS_NOTIFICATION_ID, buildNotification())
+                    }
+                } else {
+                    runCatching {
+                        startForeground(FGS_NOTIFICATION_ID, buildNotification())
+                        foregroundActive = true
+                        Log.i(TAG, "engine notification promoted (terminals=$terminals busy=$sessionsActive)")
+                    }.onFailure { error ->
+                        Log.w(TAG, "could not promote to foreground", error)
+                    }
+                }
+            } else if (foregroundActive) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                foregroundActive = false
+                Log.i(TAG, "engine notification demoted (no terminal or background work)")
+            }
+        }
+    }
+
+    /**
+     * Periodic busy check behind the foreground policy: `GET
+     * /api/session/active` reports sessions with work in flight. Runs every
+     * [ACTIVE_POLL_MS] on the supervisor thread; the HTTP call itself is
+     * handed to a short-lived thread so a slow loopback never stalls
+     * supervision. Failures keep the previous value (no flapping).
+     */
+    private val busyPoll: Runnable = object : Runnable {
+        override fun run() {
+            if (stopped.get()) return
+            val url = State.baseurl
+            val password = State.password
+            if (enginePhase == PHASE_RUNNING && url != null && password != null) {
+                thread(name = "opencode-session-active") {
+                    val active = queryActiveSessions(url, password)
+                    if (active != null && active != sessionsActive) {
+                        sessionsActive = active
+                        handler.post { syncForegroundState() }
+                    }
+                }
+            }
+            handler.postDelayed(this, ACTIVE_POLL_MS)
+        }
+    }
+
+    /** Busy-session probe; null when the engine did not answer this round. */
+    private fun queryActiveSessions(url: String, password: String): Boolean? {
+        var connection: HttpURLConnection? = null
+        return try {
+            val credentials = android.util.Base64.encodeToString(
+                "opencode:$password".toByteArray(Charsets.UTF_8),
+                android.util.Base64.NO_WRAP,
+            )
+            connection = URL(url.trimEnd('/') + "/api/session/active").openConnection() as HttpURLConnection
+            connection.connectTimeout = 1500
+            connection.readTimeout = 2500
+            connection.useCaches = false
+            connection.setRequestProperty("Authorization", "Basic $credentials")
+            connection.setRequestProperty("Accept", "application/json")
+            if (connection.responseCode != 200) {
+                null
+            } else {
+                val body = connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                JSONObject(body).optJSONObject("data")?.length()?.let { it > 0 }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     /**
@@ -222,10 +337,10 @@ export PS1
             else -> getString(R.string.engine_status_starting)
         }
         val sessions = if (::broker.isInitialized) broker.sessionCount() else 0
-        val detail = if (sessions == 0) {
-            getString(R.string.engine_no_terminals)
-        } else {
-            resources.getQuantityString(R.plurals.engine_terminals_count, sessions, sessions)
+        val detail = when {
+            sessions > 0 -> resources.getQuantityString(R.plurals.engine_terminals_count, sessions, sessions)
+            sessionsActive -> getString(R.string.engine_agent_running)
+            else -> null
         }
         val wakeLabel = if (wakeLock?.isHeld == true) {
             R.string.engine_action_wake_release
@@ -234,7 +349,7 @@ export PS1
         }
         return Notification.Builder(this, FGS_CHANNEL)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText("$status · $detail")
+            .setContentText(if (detail == null) status else "$status · $detail")
             .setSmallIcon(R.drawable.ic_stat_opencode)
             .setContentIntent(open)
             .setOngoing(true)
@@ -246,11 +361,17 @@ export PS1
             .build()
     }
 
-    /** Reposts the panel with current status; safe to call from any thread. */
+    /**
+     * Re-evaluates the foreground policy and panel content. Safe to call
+     * from any thread: when the supervisor handler exists the decision runs
+     * there, serialized with spawns and phase changes.
+     */
     private fun refreshNotification() {
         if (stopped.get()) return
-        runCatching {
-            getSystemService(NotificationManager::class.java)?.notify(FGS_NOTIFICATION_ID, buildNotification())
+        if (::handler.isInitialized) {
+            handler.post { syncForegroundState() }
+        } else {
+            syncForegroundState()
         }
     }
 
@@ -292,6 +413,7 @@ export PS1
             killEngine()
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundActive = false
             stopSelf()
             // The UI shares this process: leaving it alive would strand a
             // frozen terminal over a dead engine (the activity never
@@ -454,7 +576,9 @@ export PS1
         try {
             val reader = stream.bufferedReader(Charsets.UTF_8)
             reader.forEachLine { line ->
-                Log.d(TAG, "engine: $line")
+                // Engine output is diagnostic only; never let a credential
+                // shaped like a URL query or Basic header reach logcat.
+                Log.d(TAG, "engine: " + line.replace(AUTH_TOKEN_PATTERN, "auth_token=[redacted]").replace(BASIC_PATTERN, "Basic [redacted]"))
                 // Serve prints `server listening on http://127.0.0.1:PORT`; the
                 // password never has to be parsed because it was set in the env.
                 LISTENING_REGEX.find(line)?.let { State.set(it.groupValues[1], State.password) }
@@ -515,6 +639,8 @@ export PS1
         private const val TAG = "OpenCodeEngine"
         /** A run this long clears the crash budget instead of counting toward it. */
         private const val STABLE_ENGINE_MS = 60_000L
+        /** How often the supervisor re-checks for busy agent sessions. */
+        private const val ACTIVE_POLL_MS = 30_000L
         /** Ongoing engine notification; separate from the page's notify channel. */
         private const val FGS_CHANNEL = "opencode-engine"
         private const val FGS_NOTIFICATION_ID = 1
@@ -527,6 +653,8 @@ export PS1
         const val ENGINE_LIBRARY_NAME = "libopencode.so"
         const val LOOPBACK_HOST = "127.0.0.1"
         val LISTENING_REGEX = Regex("""server listening on (\S+)""")
+        val AUTH_TOKEN_PATTERN = Regex("""auth_token=[^&\s]+""")
+        val BASIC_PATTERN = Regex("""Basic\s+[A-Za-z0-9+/=]+""")
 
         fun start(context: Context) {
             // onCreate promotes the service immediately; Android requires the

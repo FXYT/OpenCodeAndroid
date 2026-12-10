@@ -14,8 +14,8 @@ android {
         applicationId = "ai.opencode.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "2.3.1"
+        versionCode = 8
+        versionName = "2.3.2"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

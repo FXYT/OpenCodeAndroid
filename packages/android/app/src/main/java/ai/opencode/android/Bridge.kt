@@ -247,6 +247,17 @@ class Bridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun installUpdate(): Boolean = activity.updateManager.install()
 
+    /** Whether background "update available" notifications are enabled. */
+    @JavascriptInterface
+    fun updateNotificationsEnabled(): Boolean = activity.updateManager.areNotificationsEnabled()
+
+    /** Sets the update-notification preference; false only when rejected. */
+    @JavascriptInterface
+    fun setUpdateNotificationsEnabled(enabled: Boolean): Boolean {
+        activity.updateManager.setNotificationsEnabled(enabled)
+        return true
+    }
+
     @JavascriptInterface
     fun notify(title: String, description: String?) {
         val manager = activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

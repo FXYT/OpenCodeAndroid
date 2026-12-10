@@ -1,13 +1,20 @@
 ﻿package ai.opencode.android
 
+import android.Manifest
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
@@ -50,17 +57,47 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
     // Never leaves this class: installs only ever start for an APK whose hash
     // matches what the checked release published.
     private var requiredDigest: String? = null
+    private var pendingName: String = ""
+    private var pendingNotes: String = ""
+    // Lazy: MainActivity constructs this manager as a property initializer,
+    // before the Activity context is attached. Eager SharedPreferences
+    // access here crashes activity instantiation (verified on device).
+    private val prefs by lazy { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+
+    @Volatile private var pendingLoaded = false
+
+    /**
+     * Restores a pending update across process death on first use (never
+     * from init: see [prefs]): opening the app again must offer the update
+     * the user missed, not forget it.
+     */
+    private fun loadPending() {
+        if (pendingLoaded) return
+        pendingLoaded = true
+        requiredVersion = prefs.getString(KEY_PENDING_VERSION, null)
+        requiredUrl = prefs.getString(KEY_PENDING_URL, null)
+        requiredDigest = prefs.getString(KEY_PENDING_DIGEST, null)?.ifBlank { null }
+        pendingName = prefs.getString(KEY_PENDING_NAME, "") ?: ""
+        pendingNotes = prefs.getString(KEY_PENDING_NOTES, "") ?: ""
+    }
     // The latest status sent to the page in this process. The page starts with
     // no updater state, so the shell replays this on every load; otherwise the
     // settings button stays disabled until a check happens to emit one.
     @Volatile
     private var last: JSONObject = JSONObject().put("status", "idle")
 
-    /** Starts a release check; false while one is already in flight. */
+    /**
+     * Starts a release check. Returns true when a check is in flight after
+     * the call (started now, or already running from a foreground/alarm
+     * trigger): the page waits for the terminal state either way, so a
+     * second caller must not synthesize a spurious error.
+     */
     fun check(): Boolean {
-        if (!running.compareAndSet(false, true)) return false
+        loadPending()
+        if (!running.compareAndSet(false, true)) return true
         cancelled.set(false)
         val gen = generation.incrementAndGet()
+        prefs.edit().putLong(KEY_LAST_CHECK_AT, System.currentTimeMillis()).apply()
         emitState(state("checking"))
         thread(name = "opencode-update-check") {
             val release = fetchLatestRelease()
@@ -70,12 +107,32 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
                 requiredVersion = next.optString("version")
                 requiredUrl = next.optString("url")
                 requiredDigest = next.optString("digest").ifBlank { null }
+                pendingName = next.optString("name")
+                pendingNotes = next.optString("notes")
+                persistPending()
+                maybeNotifyUpdate(
+                    version = next.optString("version"),
+                    name = pendingName,
+                    notes = pendingNotes,
+                )
+            } else if (next.optString("status") == "up-to-date") {
+                clearPending()
             }
             // The page decodes official state shapes only; url and digest stay here.
+            // A failed re-check must not erase a persisted pending offer: if
+            // GitHub is unreachable, the missed update stays on offer (the
+            // download itself will surface any real network error later).
             val official = when (next.optString("status")) {
                 "download-required" ->
                     JSONObject().put("status", "download-required").put("version", next.optString("version"))
-                "error" -> JSONObject().put("status", "error").put("message", next.optString("message"))
+                "error" -> {
+                    val pending = requiredVersion
+                    if (pending != null && !requiredUrl.isNullOrBlank() && !pendingIsStale()) {
+                        JSONObject().put("status", "download-required").put("version", pending)
+                    } else {
+                        JSONObject().put("status", "error").put("message", next.optString("message"))
+                    }
+                }
                 else -> JSONObject().put("status", "up-to-date")
             }
             handler.post {
@@ -85,6 +142,48 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             }
         }
         return true
+    }
+
+    /**
+     * Foreground-return check (activity resume): runs at most once per
+     * [AUTO_CHECK_INTERVAL_MS], and never while an update is already known
+     * pending (the replayed state offers it in-app instead). This is what
+     * surfaces a missed background check the next time the app opens.
+     */
+    fun autoCheck(): Boolean {
+        loadPending()
+        if (running.get()) return false
+        if (requiredVersion != null && !pendingIsStale()) return false
+        val lastCheck = prefs.getLong(KEY_LAST_CHECK_AT, 0L)
+        if (System.currentTimeMillis() - lastCheck < AUTO_CHECK_INTERVAL_MS) return false
+        return check()
+    }
+
+    /**
+     * Blocking check for the daily alarm receiver: same fetch/evaluate/
+     * persist/notify path as [check], on the caller's background thread and
+     * without page emissions. Errors are silent here (no page is listening);
+     * the next foreground open retries via [autoCheck].
+     */
+    fun checkBlocking() {
+        loadPending()
+        prefs.edit().putLong(KEY_LAST_CHECK_AT, System.currentTimeMillis()).apply()
+        val next = evaluate(fetchLatestRelease())
+        if (next.optString("status") == "download-required") {
+            requiredVersion = next.optString("version")
+            requiredUrl = next.optString("url")
+            requiredDigest = next.optString("digest").ifBlank { null }
+            pendingName = next.optString("name")
+            pendingNotes = next.optString("notes")
+            persistPending()
+            maybeNotifyUpdate(
+                version = next.optString("version"),
+                name = pendingName,
+                notes = pendingNotes,
+            )
+        } else if (next.optString("status") == "up-to-date") {
+            clearPending()
+        }
     }
 
     /**
@@ -105,6 +204,7 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
 
     /** Starts the download of the required release APK and its install; false when nothing is required. */
     fun install(): Boolean {
+        loadPending()
         val version = requiredVersion ?: return false
         val url = requiredUrl
         if (url.isNullOrBlank()) return false
@@ -115,9 +215,10 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
         thread(name = "opencode-update-download") {
             val file = File(context.cacheDir, "opencode-$version.apk")
             var error: String? = null
-            if (!downloadFile(url, file)) {
+            if (!downloadFile(url, file) { percent -> postDownloadProgress(version, percent) }) {
                 error = "Could not download the update APK from GitHub."
             }
+            cancelDownloadNotification()
             if (cancelled.get() || gen != generation.get()) {
                 file.delete()
                 return@thread
@@ -315,6 +416,9 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             .put("version", latest)
             .put("url", url)
             .put("digest", asset.optString("digest"))
+            .put("name", release.optString("name").ifBlank { latest })
+            .put("html_url", release.optString("html_url"))
+            .put("notes", release.optString("body").take(MAX_NOTES_CHARS))
     }
 
     /** The universal APK asset: name contains "universal", else the sole APK asset. */
@@ -328,7 +432,7 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             ?: apks.singleOrNull()
     }
 
-    private fun downloadFile(url: String, target: File): Boolean {
+    private fun downloadFile(url: String, target: File, onProgress: (Int) -> Unit = {}): Boolean {
         if (!url.startsWith("https://")) return false
         return try {
             val connection = URL(url).openConnection() as HttpURLConnection
@@ -340,6 +444,9 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             activeConnection = connection
             val code = connection.responseCode
             if (code < 200 || code >= 300) return false
+            val total = connection.contentLengthLong
+            var downloaded = 0L
+            var lastPercent = -1
             FileOutputStream(target).use { output ->
                 connection.inputStream.use { input ->
                     val buffer = ByteArray(64 * 1024)
@@ -347,6 +454,14 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
                     while (read != -1) {
                         if (cancelled.get()) return false
                         output.write(buffer, 0, read)
+                        downloaded += read
+                        if (total > 0) {
+                            val percent = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                onProgress(percent)
+                            }
+                        }
                         read = input.read(buffer)
                     }
                 }
@@ -390,8 +505,185 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
         return payload
     }
 
-    /** The status a freshly loaded page should start from: the latest this process sent. */
-    fun initialState(): JSONObject = last
+    /** Persists the pending update so it survives process death (replay + install). */
+    private fun persistPending() {
+        prefs.edit()
+            .putString(KEY_PENDING_VERSION, requiredVersion)
+            .putString(KEY_PENDING_URL, requiredUrl)
+            .putString(KEY_PENDING_DIGEST, requiredDigest)
+            .putString(KEY_PENDING_NAME, pendingName)
+            .putString(KEY_PENDING_NOTES, pendingNotes)
+            .apply()
+    }
+
+    /** Drops the pending update and its notification (installed or superseded). */
+    private fun clearPending() {
+        requiredVersion = null
+        requiredUrl = null
+        requiredDigest = null
+        pendingName = ""
+        pendingNotes = ""
+        prefs.edit()
+            .remove(KEY_PENDING_VERSION)
+            .remove(KEY_PENDING_URL)
+            .remove(KEY_PENDING_DIGEST)
+            .remove(KEY_PENDING_NAME)
+            .remove(KEY_PENDING_NOTES)
+            .apply()
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)
+                ?.cancel(UPDATE_NOTIFICATION_ID)
+        }
+    }
+
+    /** A persisted pending version at/below the installed build is history, not an offer. */
+    private fun pendingIsStale(): Boolean {
+        val pending = requiredVersion ?: return false
+        val current = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0"
+        return compareVersions(pending, current) <= 0
+    }
+
+    /** The user-facing update-notification preference (default on). */
+    fun areNotificationsEnabled(): Boolean {
+        loadPending()
+        return prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        loadPending()
+        prefs.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, enabled).apply()
+        if (!enabled) {
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(UPDATE_NOTIFICATION_ID)
+            }
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        if (!prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
+    private fun ensureUpdateChannel(manager: NotificationManager) {
+        manager.createNotificationChannel(
+            NotificationChannel(
+                UPDATE_CHANNEL,
+                context.getString(R.string.update_channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = context.getString(R.string.update_channel_description)
+                setShowBadge(false)
+            },
+        )
+    }
+
+    /**
+     * Posts the "update available" notification at most once per version per
+     * [NOTIFY_THROTTLE_MS], honoring the user's Later snooze ([KEY_SNOOZE_UNTIL]
+     * +24h) and the notifications-enabled setting. Tapping opens the app,
+     * where the persisted pending state replays into the in-app prompt
+     * (download + notes are in the big-text style here as well).
+     */
+    private fun maybeNotifyUpdate(version: String, name: String, notes: String) {
+        if (version.isBlank() || pendingIsStale()) return
+        if (!canPostNotifications()) return
+        val now = System.currentTimeMillis()
+        if (now < prefs.getLong(KEY_SNOOZE_UNTIL, 0L)) return
+        if (prefs.getString(KEY_NOTIFIED_VERSION, null) == version &&
+            now - prefs.getLong(KEY_NOTIFIED_AT, 0L) < NOTIFY_THROTTLE_MS
+        ) {
+            return
+        }
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        ensureUpdateChannel(manager)
+        val open = PendingIntent.getActivity(
+            context,
+            0,
+            Intent(context, MainActivity::class.java)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val snooze = PendingIntent.getBroadcast(
+            context,
+            1,
+            Intent(context, UpdateSnoozeReceiver::class.java).setAction(ACTION_SNOOZE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val excerpt = notes.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        val notification = Notification.Builder(context, UPDATE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_opencode)
+            .setContentTitle(context.getString(R.string.update_notification_title, version))
+            .setContentText(name.ifBlank { excerpt })
+            .setStyle(Notification.BigTextStyle().bigText(notes.ifBlank { name }))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, context.getString(R.string.update_notification_action_open), open).build())
+            .addAction(Notification.Action.Builder(null, context.getString(R.string.update_notification_action_later), snooze).build())
+            .build()
+        runCatching { manager.notify(UPDATE_NOTIFICATION_ID, notification) }
+            .onSuccess {
+                prefs.edit()
+                    .putString(KEY_NOTIFIED_VERSION, version)
+                    .putLong(KEY_NOTIFIED_AT, now)
+                    .apply()
+            }
+            .onFailure { error -> Log.w(TAG, "update notification failed", error) }
+    }
+
+    /** Progress for the in-app-initiated download; silent without permission. */
+    private fun postDownloadProgress(version: String, percent: Int) {
+        if (!canPostNotifications()) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        ensureUpdateChannel(manager)
+        val open = PendingIntent.getActivity(
+            context,
+            2,
+            Intent(context, MainActivity::class.java)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(context, UPDATE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_opencode)
+            .setContentTitle(context.getString(R.string.update_download_title, version))
+            .setContentText("$percent%")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, percent, percent == 0)
+            .build()
+        runCatching { manager.notify(DOWNLOAD_NOTIFICATION_ID, notification) }
+    }
+
+    private fun cancelDownloadNotification() {
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)?.cancel(DOWNLOAD_NOTIFICATION_ID)
+        }
+    }
+
+    /**
+     * The status a freshly loaded page should start from: the latest this
+     * process sent, or — after process death — the persisted pending update
+     * (unless an install already moved past it), so a missed prompt is
+     * offered again on the next open.
+     */
+    fun initialState(): JSONObject {
+        loadPending()
+        if (last.optString("status") != "idle") return last
+        val pending = requiredVersion
+        if (pending != null && !requiredUrl.isNullOrBlank()) {
+            if (pendingIsStale()) {
+                clearPending()
+                return last
+            }
+            return JSONObject().put("status", "download-required").put("version", pending)
+        }
+        return last
+    }
 
     private fun emitState(payload: JSONObject) {
         last = payload
@@ -401,5 +693,86 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
     companion object {
         private const val TAG = "OpenCodeUpdate"
         const val ACTION_INSTALL_RESULT = "ai.opencode.android.UPDATE_RESULT"
+        const val ACTION_PERIODIC_CHECK = "ai.opencode.android.PERIODIC_UPDATE_CHECK"
+        const val ACTION_SNOOZE = "ai.opencode.android.SNOOZE_UPDATE_NOTIFICATION"
+
+        private const val PREFS = "opencode-updates"
+        private const val KEY_PENDING_VERSION = "pending_version"
+        private const val KEY_PENDING_URL = "pending_url"
+        private const val KEY_PENDING_DIGEST = "pending_digest"
+        private const val KEY_PENDING_NAME = "pending_name"
+        private const val KEY_PENDING_NOTES = "pending_notes"
+        private const val KEY_LAST_CHECK_AT = "last_check_at"
+        private const val KEY_NOTIFIED_VERSION = "notified_version"
+        private const val KEY_NOTIFIED_AT = "notified_at"
+        private const val KEY_SNOOZE_UNTIL = "snooze_until"
+        private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
+
+        private const val UPDATE_CHANNEL = "opencode-updates"
+        private const val UPDATE_NOTIFICATION_ID = 42
+        private const val DOWNLOAD_NOTIFICATION_ID = 43
+
+        private const val DAY_MS = 86_400_000L
+        private const val AUTO_CHECK_INTERVAL_MS = 900_000L
+        private const val NOTIFY_THROTTLE_MS = 7 * 86_400_000L
+        private const val MAX_NOTES_CHARS = 3000
+
+        /**
+         * (Re)schedules the daily inexact background check. Called on every
+         * app create; `setInexactRepeating` replaces any existing alarm for
+         * the same PendingIntent, so this stays a single daily alarm. The
+         * receiver re-arms it as well (alarms do not survive a reboot).
+         */
+        fun schedulePeriodicCheck(context: Context) {
+            val alarm = context.getSystemService(AlarmManager::class.java) ?: return
+            val intent = Intent(context, UpdateAlarmReceiver::class.java)
+                .setAction(ACTION_PERIODIC_CHECK)
+            val pending = PendingIntent.getBroadcast(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val firstAt = SystemClock.elapsedRealtime() + DAY_MS
+            runCatching {
+                alarm.setInexactRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP, firstAt, DAY_MS, pending)
+            }.onFailure { error ->
+                Log.w(TAG, "could not schedule periodic update check", error)
+            }
+        }
+    }
+}
+
+/**
+ * Daily background update check: runs the same blocking fetch/evaluate/
+ * notify path as a foreground check, off the main thread via goAsync. A
+ * network failure is silent — the next foreground open retries.
+ */
+class UpdateAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        UpdateManager.schedulePeriodicCheck(context)
+        val pending = goAsync()
+        thread(name = "opencode-update-alarm") {
+            try {
+                UpdateManager(context.applicationContext) {}.checkBlocking()
+            } catch (caught: Exception) {
+                Log.w("OpenCodeUpdate", "periodic update check failed", caught)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
+
+/** "Later" on the update notification: 24h snooze, notification dismissed. */
+class UpdateSnoozeReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val prefs = context.getSharedPreferences("opencode-updates", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putLong("snooze_until", System.currentTimeMillis() + 86_400_000L)
+            .apply()
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)?.cancel(42)
+        }
     }
 }

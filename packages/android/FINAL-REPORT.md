@@ -665,3 +665,138 @@ approved the About design as-is on these captures (2026-12-09).
 Unchanged limitations from §13/§14 stand (W^X toolchains, fff, provider
 streaming untested without credentials, no physical ARM64/Redmi verification;
 Redmi remained offline).
+
+---
+
+## 17. 2.3.2 consolidated fix record (2026-12-10)
+
+Version `2.3.2` (`versionCode 8`). One release for the whole cycle; no
+intermediate bumps were published.
+
+### 17.1 Startup: ERR_CONNECTION_REFUSED gate + recovery
+
+Root causes: (a) the WebView navigated as soon as the engine printed its
+bind line, before authenticated readiness; (b) `lastLoaded` was recorded
+before loading, so a transient refusal within one engine lifetime never
+retried and the Chromium error page (URL + `auth_token` visible) stayed up;
+(c) `onReceivedError` only logged. Fix in `MainActivity.kt`: startup state
+machine — splash (logo + phase text) → authenticated health gate
+(`GET /api/info`, Basic `opencode:<lifetime token>`, 250 ms polls, 120 s
+budget) → navigate only on 200; main-frame errors/5xx re-enter the gate
+(WebView hidden, splash shown); first-boot deadline shows error + Retry
+while polling continues. Verified: cold launches ready in 17,378 ms /
+18,684 ms / 21,685 ms (logcat `engine ready in`), Home reached, no error
+page (`start-01/02/06/08.png`); `kill -9` of the engine recovers through
+the supervisor + gate (`start-05/07/09.png` — splash correctly centered
+with dark readable text after the color fix below). Token rotation proven:
+old token `401`, new token `200` on `/api/info` after respawn. Bind check:
+`/proc/net/tcp` shows only `127.0.0.1:4096` LISTEN.
+
+Splash defects found by screenshot + pixel sampling and fixed: text views
+lacked `Gravity.CENTER` (rendered at top), and `splash_text`/`splash_bg`
+were authored `#RRGGBBAA` while Android parses `#AARRGGBB`
+(`#161616ff` = alpha 0x16 pale lavender at 9% opacity; darkest text pixel
+sampled #E2E2FA). Colors corrected in both day/night values; retested dark
+on light (`start-09.png`).
+
+### 17.2 Notification foreground policy
+
+`EngineService` now promotes/demotes by requirement: terminals > 0, busy
+agent sessions (`/api/session/active` polled every 30 s), engine not
+running, wake lock held, or app backgrounded. Verified matrix on the
+emulator: app visible + 0 terminals → no notification record, clean shade
+(`policy-01.png`); backgrounded → "Engine running" (`policy-02.png`);
+visible + terminal open → "Engine running · 1 active terminal"
+(`policy-04/05.png` + `dumpsys notification` text). Exit/wake-lock verified
+in §16.4 (unchanged code paths).
+
+### 17.3 Automatic update checks + notifications
+
+`UpdateManager`: persisted pending update (version/url/digest/name/notes)
+survives process death; `check()` preserves a pending offer on network
+error; `autoCheck()` on foreground return (15-min throttle); daily
+inexact `AlarmManager` (`ELAPSED_REALTIME_WAKEUP`, 86,400,000 ms —
+verified in `dumpsys alarm` as `ai.opencode.android.PERIODIC_UPDATE_CHECK`)
+fires `UpdateAlarmReceiver` → blocking check; notifications throttled
+(once per version per 7 days), 24 h "Later" snooze receiver, permission-
+and setting-gated (`canPostNotifications`), download progress
+notifications during install download. Settings → Updates gained an
+"Update notifications" Switch (Bridge `updateNotificationsEnabled` /
+`setUpdateNotificationsEnabled`): flipping writes
+`notifications_enabled` to `opencode-updates` prefs (verified false→true
+round-trip, `toggle-01.png`).
+
+Offline replay verified: with TCP/443 dropped and a persisted simulated
+pending (9.9.9), relaunch offers "Download OpenCode" with the Android
+dialog (`pend-03/04.png`) and retains pending; a genuine online
+up-to-date check clears it (prefs inspected). SHA-256/signature/version
+guards and "never claim installed before PackageInstaller" unchanged from
+§16.3. A startup crash found during testing (eager `getSharedPreferences`
+in the `UpdateManager` property initializer, before Activity attach) was
+fixed by lazy prefs + deferred `loadPending()`.
+
+### 17.4 Terminal + workspace retest
+
+- `pwd` → `/storage/emulated/0/Android/data/ai.opencode.android/files/workspace`
+  behind `~/workspace $` prompt (`policy-04.png`).
+- Pipes (`echo abc|tr a-z A-Z` → `ABC`), stderr (`ls: /nonexistent`), exit
+  code (`EXIT:1`), Ctrl+C interrupts `sleep 30` (`^C`), Ctrl+D ends `cat`
+  (`term-01…03.png`).
+- Toolchains: `uname -m` = x86_64; `which python3 node rustc gcc g++`
+  empty — W^X limitation stands, documented in release notes (§17.6).
+- Git HTTPS: `git ls-remote https://github.com/octocat/Hello-World.git`
+  returned refs on-device (`term-04.png`).
+- Heavy load: 15 s `while true` spin + Ctrl+C; app pid constant
+  (4951→4951), prompt responsive; PSS app 80,380 KB under load, 82,056 KB
+  idle-ish; engine PSS 321,687 KB this run (2 GB AVD).
+- Workspace: SAF picker (DocumentsUI) → Documents allowed → settings =
+  Internal storage/Documents; new terminal `~/Documents $`,
+  `pwd=/storage/emulated/0/Documents` (`ws-03/04/05.png`); Restore default
+  → `~/workspace` verified. Picker initially paints blank for ~10 s on
+  this AVD (DocumentsUI cold start) then lists normally.
+
+### 17.5 Clipboard round-trip (was inconclusive since §9)
+
+Root causes: (1) ghostty clears click-without-drag selections on mouseup,
+so a long-press created no selection and Copy always failed with "no
+selection"; (2) UI clipboard order trusted `navigator.clipboard` first —
+WebView `writeText` can resolve without storing and `readText` can resolve
+empty, skipping the working shell bridge (proven via CDP:
+`writeClipboard`/`readClipboard` round-tripped `roundtrip-test-42`).
+Fixes in `clipboard-bar.tsx`: bridge-first copy/paste; on pill-open
+pointer-up, programmatically select the word at the press point
+(`selectLines` + word-span `select`, deferred 50 ms past ghostty's
+mouseup clear; a synthetic double-click was tried and rejected because
+ghostty's click handler auto-copies and clobbered the clipboard with the
+prompt word). Verified: long-press selects `clipboard-marker-123`
+(highlighted, `clip-17.png`), pill Copy puts the exact word in the system
+clipboard (bridge read-back), pill Paste inserts it at the prompt
+(`clip-18.png`). `gui-plugins` typecheck clean (1,185 files); oxlint
+native binding is broken in this environment (`MODULE_NOT_FOUND`), so
+lint could not run locally — CI does not gate on it either.
+
+### 17.6 Security notes for this cycle
+
+- Auth token: per-engine-lifetime random secret (43 chars), rotated on
+  every spawn; screenshot exposure is bounded to that lifetime and to
+  loopback; old tokens verified `401`. Error/log paths now redact
+  `auth_token` and Basic credentials (WebView client + engine stdout
+  scrub). Recommended rotation = restart the engine (any respawn rotates).
+- Keystore-backed API keys: still not implemented — engine `auth.json`
+  lives in app-private storage; implementing sealed storage around the
+  engine's own credential files was assessed and deferred (would require
+  engine-side changes; no fake claims made). Signing identity remains the
+  long-lived release key (CI secret) for in-place updates.
+
+### 17.7 Limitations carried into 2.3.2
+
+Physical ARM64/Redmi and API 26–28/34–36 remain unverified (Redmi
+offline). Toolchains remain blocked by W^X (documented, with `which`
+evidence). Provider streaming untested (no credentials). Daily alarm is
+inexact under battery policy. No Rust/C++ additions: the measurable costs
+are the Bun engine image/startup (≈18–22 s to authenticated readiness on
+the 2 GB AVD) and WebView rendering; the PTY path is already native C, and
+no separable hot spot justified new native surface this cycle.
+
+Live updater E2E against the published 2.3.2 artifacts is recorded in the
+addendum following this section once CI completes.

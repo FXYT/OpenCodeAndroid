@@ -27,6 +27,8 @@ type AndroidBridge = {
   startUpdateCheck(): boolean
   cancelUpdateCheck(): boolean
   installUpdate(): boolean
+  updateNotificationsEnabled?: () => boolean
+  setUpdateNotificationsEnabled?: (enabled: boolean) => boolean
 }
 
 declare global {

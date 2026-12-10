@@ -1,7 +1,8 @@
-import { createMemo, type JSX } from "solid-js"
+import { createMemo, createSignal, Show, type JSX } from "solid-js"
 import { Button } from "@opencode/ui/button"
 import { Switch } from "@opencode/ui/switch"
 import { usePlugin } from "@opencode/plugin/gui"
+import { androidHost } from "./android-host"
 import { updaterAction } from "./action"
 import type { UpdaterState } from "@opencode/plugin/gui/updater"
 import type definition from "./index"
@@ -10,6 +11,11 @@ export default function UpdatesSection(props: { state: () => UpdaterState | unde
   const ctx = usePlugin<typeof definition>()
   const releaseNotes = ctx.stores.releaseNotes
   const action = createMemo(() => updaterAction(props.state()))
+  // Android-only: the shell owns background update notifications, so the
+  // preference lives there; absent on desktop/web, where the row never shows.
+  const host = androidHost()
+  const android = !!host?.updateNotificationsEnabled && !!host.setUpdateNotificationsEnabled
+  const [notifyEnabled, setNotifyEnabled] = createSignal(host?.updateNotificationsEnabled?.() ?? true)
 
   return (
     <div class="settings-section">
@@ -28,6 +34,20 @@ export default function UpdatesSection(props: { state: () => UpdaterState | unde
             />
           </div>
         </Row>
+
+        <Show when={android}>
+          <Row title={ctx.t("notifications.title")} description={ctx.t("notifications.description")}>
+            <div data-action="settings-update-notifications">
+              <Switch
+                checked={notifyEnabled()}
+                onChange={(checked) => {
+                  host?.setUpdateNotificationsEnabled?.(checked)
+                  setNotifyEnabled(checked)
+                }}
+              />
+            </div>
+          </Row>
+        </Show>
 
         <Row title={ctx.t("check.title")} description={ctx.t("check.description")}>
           <Button

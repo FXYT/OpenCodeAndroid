@@ -2,7 +2,17 @@
 <resources>
     <string name="app_name">OpenCode</string>
     <!-- Official copy: packages/app i18n "error.page.description.localServerStartup". -->
-    <string name="splash_failed">An error occurred while starting the local server.</string>
+    <string name="splash_failed">An error occurred while starting the local server. Keep OpenCode open, or tap Retry.</string>
+    <string name="splash_starting">Starting the local engine…</string>
+    <string name="splash_restarting">Engine restarting…</string>
+    <string name="splash_retry">Retry</string>
+    <string name="engine_agent_running">Agent session running</string>
+    <string name="update_channel_name">App updates</string>
+    <string name="update_channel_description">Notifies you when a newer OpenCode Android release is available.</string>
+    <string name="update_notification_title">OpenCode %1$s is available</string>
+    <string name="update_notification_action_open">Update now</string>
+    <string name="update_notification_action_later">Later</string>
+    <string name="update_download_title">Downloading OpenCode %1$s</string>
     <string name="notification_channel_name">OpenCode</string>
     <!-- Ongoing notification for the engine foreground service. -->
     <string name="engine_channel_name">Engine</string>

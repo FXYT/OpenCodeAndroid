@@ -3,8 +3,8 @@
     <!-- Night values from the official dark theme in packages/ui theme.css
          (icon-base #7e7e7e, icon-strong-base #ededed) and the v2 background
          token grey-1200 for the deep background. -->
-    <color name="splash_bg">#080808ff</color>
+    <color name="splash_bg">#FF080808</color>
     <color name="splash_icon_base">#7e7e7e</color>
     <color name="splash_icon_strong_base">#ededed</color>
-    <color name="splash_text">#fafafaff</color>
+    <color name="splash_text">#FFFAFAFA</color>
 </resources>

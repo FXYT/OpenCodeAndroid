@@ -60,6 +60,16 @@
             android:name=".UpdateResultReceiver"
             android:exported="false" />
 
+        <!-- Daily inexact update check + update-notification snooze. Both are
+             explicit-intent only (exported=false): the alarm PendingIntent and
+             the notification's Later action are the only senders. -->
+        <receiver
+            android:name=".UpdateAlarmReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".UpdateSnoozeReceiver"
+            android:exported="false" />
+
         <service
             android:name=".EngineService"
             android:exported="false"

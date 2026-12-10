@@ -87,33 +87,33 @@ jobs:
             --ks-pass pass:android \
             --key-pass pass:android \
             --ks-key-alias androiddebugkey \
-            --out OpenCode-2.3.1-universal.apk universal-aligned.apk
-          python3 script/trim-apk.py OpenCode-2.3.1-universal.apk OpenCode-2.3.1-x86_64-trimmed.apk lib/arm64-v8a/
-          "$BT/zipalign" -p -f 4 OpenCode-2.3.1-x86_64-trimmed.apk x86_64-aligned.apk
+            --out OpenCode-2.3.2-universal.apk universal-aligned.apk
+          python3 script/trim-apk.py OpenCode-2.3.2-universal.apk OpenCode-2.3.2-x86_64-trimmed.apk lib/arm64-v8a/
+          "$BT/zipalign" -p -f 4 OpenCode-2.3.2-x86_64-trimmed.apk x86_64-aligned.apk
           "$BT/apksigner" sign \
             --ks "$RUNNER_TEMP/release.keystore" \
             --ks-pass pass:android \
             --key-pass pass:android \
             --ks-key-alias androiddebugkey \
-            --out OpenCode-2.3.1-x86_64.apk x86_64-aligned.apk
-          python3 script/trim-apk.py OpenCode-2.3.1-universal.apk OpenCode-2.3.1-arm64-v8a-trimmed.apk lib/x86_64/
-          "$BT/zipalign" -p -f 4 OpenCode-2.3.1-arm64-v8a-trimmed.apk arm64-aligned.apk
+            --out OpenCode-2.3.2-x86_64.apk x86_64-aligned.apk
+          python3 script/trim-apk.py OpenCode-2.3.2-universal.apk OpenCode-2.3.2-arm64-v8a-trimmed.apk lib/x86_64/
+          "$BT/zipalign" -p -f 4 OpenCode-2.3.2-arm64-v8a-trimmed.apk arm64-aligned.apk
           "$BT/apksigner" sign \
             --ks "$RUNNER_TEMP/release.keystore" \
             --ks-pass pass:android \
             --key-pass pass:android \
             --ks-key-alias androiddebugkey \
-            --out OpenCode-2.3.1-arm64-v8a.apk arm64-aligned.apk
-          "$BT/apksigner" verify --print-certs OpenCode-2.3.1-universal.apk
-          CERT=$("$BT/apksigner" verify --print-certs OpenCode-2.3.1-universal.apk | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
+            --out OpenCode-2.3.2-arm64-v8a.apk arm64-aligned.apk
+          "$BT/apksigner" verify --print-certs OpenCode-2.3.2-universal.apk
+          CERT=$("$BT/apksigner" verify --print-certs OpenCode-2.3.2-universal.apk | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
           EXPECTED=32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450
           if [ "$CERT" != "$EXPECTED" ]; then
             echo "unexpected signing certificate: $CERT (expected $EXPECTED)" >&2
             exit 1
           fi
-          "$BT/aapt2" dump badging OpenCode-2.3.1-universal.apk | head -1 | tee badging.txt
-          grep -q "package: name='ai.opencode.android' versionCode='7' versionName='2.3.1'" badging.txt
-          sha256sum OpenCode-2.3.1-universal.apk OpenCode-2.3.1-x86_64.apk OpenCode-2.3.1-arm64-v8a.apk > SHA256SUMS.txt
+          "$BT/aapt2" dump badging OpenCode-2.3.2-universal.apk | head -1 | tee badging.txt
+          grep -q "package: name='ai.opencode.android' versionCode='8' versionName='2.3.2'" badging.txt
+          sha256sum OpenCode-2.3.2-universal.apk OpenCode-2.3.2-x86_64.apk OpenCode-2.3.2-arm64-v8a.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -125,17 +125,17 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          TAG=2.3.1
-          { cat ../../RELEASE-NOTES-2.3.1.md; echo; echo '## SHA-256'; echo '```'; cat SHA256SUMS.txt; echo '```'; } > release-body.md
+          TAG=2.3.2
+          { cat ../../RELEASE-NOTES-2.3.2.md; echo; echo '## SHA-256'; echo '```'; cat SHA256SUMS.txt; echo '```'; } > release-body.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" OpenCode-2.3.1-universal.apk OpenCode-2.3.1-x86_64.apk OpenCode-2.3.1-arm64-v8a.apk SHA256SUMS.txt --clobber
+            gh release upload "$TAG" OpenCode-2.3.2-universal.apk OpenCode-2.3.2-x86_64.apk OpenCode-2.3.2-arm64-v8a.apk SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" \
               --draft \
-              --title "OpenCode for Android 2.3.1" \
+              --title "OpenCode for Android 2.3.2" \
               --notes-file release-body.md \
               --target main
-            gh release upload "$TAG" OpenCode-2.3.1-universal.apk OpenCode-2.3.1-x86_64.apk OpenCode-2.3.1-arm64-v8a.apk SHA256SUMS.txt
+            gh release upload "$TAG" OpenCode-2.3.2-universal.apk OpenCode-2.3.2-x86_64.apk OpenCode-2.3.2-arm64-v8a.apk SHA256SUMS.txt
           fi
           if [ "$PUBLISH" = "true" ]; then
             gh release edit "$TAG" --draft=false

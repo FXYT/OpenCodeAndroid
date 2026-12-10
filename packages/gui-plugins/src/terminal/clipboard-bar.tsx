@@ -68,6 +68,50 @@ export function TerminalClipboardBar(props: TerminalClipboardBarProps) {
 
   const inside = (target: EventTarget | null) => target instanceof Node && !!element?.contains(target)
 
+  /**
+   * Selects the word under a long-press point. Cell geometry mirrors
+   * ghostty's own pixelToCell (canvas size / cols/rows); selectLines and
+   * select take viewport rows and convert internally. Deferred past
+   * ghostty's mouseup clear (see the pointerup handler), and deliberately
+   * not a synthetic double-click: ghostty's click handler auto-copies its
+   * word selection, which clobbered the clipboard when long-pressing at
+   * the prompt to paste.
+   */
+  const selectWordAt = (clientX: number, clientY: number) => {
+    const canvas = props.container.querySelector("canvas")
+    const term = props.term
+
+    if (!canvas || !term.cols || !term.rows) return
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width === 0 || rect.height === 0) return
+    const col = Math.max(0, Math.min(Math.floor(((clientX - rect.left) / rect.width) * term.cols), term.cols - 1))
+    const row = Math.max(0, Math.min(Math.floor(((clientY - rect.top) / rect.height) * term.rows), term.rows - 1))
+
+    term.selectLines(row, row)
+    const line = term.getSelection().replace(/\r?\n/g, "")
+    if (!line.trim()) {
+      term.clearSelection()
+
+      return
+    }
+
+    let nearest: { start: number; length: number; distance: number } | undefined
+
+    for (const match of line.matchAll(/\S+/g)) {
+      const start = match.index
+      const end = start + match[0].length
+      if (col >= start && col < end) {
+        term.select(start, row, match[0].length)
+
+        return
+      }
+      const distance = col < start ? start - col : col - end + 1
+      if (!nearest || distance < nearest.distance) nearest = { start, length: match[0].length, distance }
+    }
+
+    if (nearest) term.select(nearest.start, row, nearest.length)
+  }
+
   const copied = () => showToast({ variant: "success", title: plugin.t("clipboard.copied") })
 
   const copy = async () => {
@@ -79,29 +123,39 @@ export function TerminalClipboardBar(props: TerminalClipboardBarProps) {
       return
     }
 
+    // Android WebView's navigator.clipboard.writeText can resolve without
+    // storing anything (no clipboard permission grant), which silently lost
+    // copies. The shell bridge writes the system clipboard directly and is
+    // authoritative whenever it is present; the web API is the fallback.
+    if (androidHost()?.writeClipboard?.(selection)) {
+      copied()
+      close()
+
+      return
+    }
+
     try {
       await navigator.clipboard.writeText(selection)
       copied()
     } catch {
-      if (androidHost()?.writeClipboard?.(selection)) {
-        copied()
-      } else {
-        showToast({ variant: "error", title: plugin.t("clipboard.unavailable") })
-      }
+      showToast({ variant: "error", title: plugin.t("clipboard.unavailable") })
     }
 
     close()
   }
 
   const paste = async () => {
-    let text: string | undefined
+    // Bridge first on Android: WebView's readText can resolve with an empty
+    // string instead of rejecting, which used to skip the bridge entirely
+    // and report "Clipboard is empty" over a full clipboard.
+    let text: string | null | undefined = androidHost()?.readClipboard?.()
 
-    try {
-      text = await navigator.clipboard.readText()
-    } catch {
-      // Android WebView denies clipboard read permission outright; the shell
-      // bridge reads the primary clip instead.
-      text = androidHost()?.readClipboard?.() ?? undefined
+    if (!text) {
+      try {
+        text = await navigator.clipboard.readText()
+      } catch {
+        text = undefined
+      }
     }
 
     if (!text) {
@@ -158,7 +212,25 @@ export function TerminalClipboardBar(props: TerminalClipboardBarProps) {
     },
     { capture: true },
   )
-  makeEventListener(props.container, "pointerup", cancel, { capture: true })
+  makeEventListener(
+    props.container,
+    "pointerup",
+    () => {
+      // A plain long press leaves ghostty with no selection: its mouseup
+      // handler clears click-without-drag selections, so Copy always found
+      // nothing. Once the pill is open and the finger lifts, select the word
+      // at the press point (deferred past ghostty's own mouseup clearing).
+      // Drag selections are untouched:
+      // the pill never opened for those (the hold was cancelled by motion).
+      const wasOpen = state.open
+      const x = originX
+      const y = originY
+      cancel()
+      if (!wasOpen) return
+      setTimeout(() => selectWordAt(x, y), 50)
+    },
+    { capture: true },
+  )
   makeEventListener(props.container, "pointercancel", cancel, { capture: true })
   makeEventListener(
     document,
