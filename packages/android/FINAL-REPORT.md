@@ -798,5 +798,42 @@ are the Bun engine image/startup (≈18–22 s to authenticated readiness on
 the 2 GB AVD) and WebView rendering; the PTY path is already native C, and
 no separable hot spot justified new native surface this cycle.
 
-Live updater E2E against the published 2.3.2 artifacts is recorded in the
-addendum following this section once CI completes.
+### 17.8 Published-artifact verification (addendum, 2026-12-10)
+
+CI [run 48529177890](https://github.com/FXYT/OpenCodeAndroid/actions/runs/48529177890)
+succeeded; [release 2.3.2](https://github.com/FXYT/OpenCodeAndroid/releases/tag/2.3.2)
+published 2026-12-10T10:56:22Z from `22bb7c9`:
+
+| Asset | Bytes | SHA-256 |
+| --- | --- | --- |
+| `OpenCode-2.3.2-universal.apk` | 175,913,307 | `cd366cd7b9ced8588909800837df78875c2f6e0090822cccb2380adcdd024bd9` |
+| `OpenCode-2.3.2-x86_64.apk` | 89,442,288 | `2815f8146be3fa55e64520ef970b5ea6217743e4dc5b1f1dfd513d977a9ec362` |
+| `OpenCode-2.3.2-arm64-v8a.apk` | 86,673,407 | `f99b4267d843a70593e6d54d35cb9b8040d9e9ce7517b00d2cf22fa71f9be3e3` |
+
+Locally re-verified after download: universal hash matches
+`SHA256SUMS.txt` and the GitHub asset digest; certificate
+`32b44b2d…a50f9f89a9fa29bcb65cb450`; badging `versionCode='8'`,
+`versionName='2.3.2'`, minSdk 26, targetSdk 36. Universal grew 4,096 B vs
+2.3.1 (new native code/resources); no features removed.
+
+**Update notification (live):** with the 2.3.1-versioned new-code build
+installed, a foreground check discovered 2.3.2 and posted "OpenCode 2.3.2
+is available" with release-name text and full notes in big-text
+(`upd-notif-01.png`, `dumpsys notification` android.title/text/bigText).
+Tapping **Update now** opened the app onto the persisted "Download
+OpenCode" offer; **Later** set `snooze_until` (+24 h) and dismissed the
+notification (prefs inspected, `upd-notif-04/05.png`). One nuance found:
+after clearing the notified throttle keys, the repost needed an explicit
+check trigger in this test (the page-start check is deduped against the
+replayed state); foreground `autoCheck`, the daily alarm and manual
+checks all post through the same path.
+
+**Updater E2E 2.3.1 → 2.3.2 (published artifacts):** installed published
+2.3.1 universal (`02462945252dda1c…`, hash-verified), Settings → Updates →
+Check now discovered 2.3.2, downloaded exactly 175,913,307 B (cache file
+size polled), in-app guards passed, PackageInstaller "Do you want to
+update this app?" → Update (`e2e-01…03.png`). Result: `versionCode=8`,
+`versionName=2.3.2`, `firstInstallTime` preserved (2026-12-03), installed
+`base.apk` SHA-256 byte-identical to the published universal asset
+(`cd366cd7b9ced8588909800837df78875c2f6e0090822cccb2380adcdd024bd9`), About
+shows v2.3.2 (`e2e-04.png`), Home + "Terminal test" session intact.
