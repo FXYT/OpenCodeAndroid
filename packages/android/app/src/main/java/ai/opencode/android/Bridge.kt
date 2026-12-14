@@ -64,7 +64,19 @@ class Bridge(private val activity: MainActivity) {
     fun openExternal(url: String) = openUrl(url)
 
     @JavascriptInterface
-    fun openBrowser(url: String) = openUrl(url)
+    fun openBrowser(url: String) {
+        // Live preview: loopback dev servers open in the native preview
+        // surface (no shell bridge inside it); everything else goes out.
+        val uri = android.net.Uri.parse(url)
+        if ((uri.scheme == "http" || uri.scheme == "https") && PreviewActivity.isLoopback(uri)) {
+            activity.startActivity(
+                android.content.Intent(activity, PreviewActivity::class.java)
+                    .putExtra(PreviewActivity.EXTRA_URL, url),
+            )
+        } else {
+            openUrl(url)
+        }
+    }
 
     /** The terminal workspace screen's current folder and whether the shell can use it. */
     @JavascriptInterface

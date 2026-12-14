@@ -5,7 +5,7 @@ import { Bus } from "@opencode/core/bus"
 import { Plugin } from "@opencode/core/plugin"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-services"
-import { ConflictError, InvalidRequestError, ServiceUnavailableError } from "@opencode/protocol/errors"
+import { InvalidRequestError, ServiceUnavailableError } from "@opencode/protocol/errors"
 import { VcsInitNotSupportedError } from "@opencode/protocol/groups/vcs"
 import { Effect } from "effect"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
@@ -26,23 +26,40 @@ export const VcsHandler = HttpApiBuilder.group(Api, "server.vcs", (handlers) =>
           yield* Plugin.awaitActivation
           const vcs = yield* Vcs.Service
           yield* vcs.initialize(providerID).pipe(
-            Effect.mapError((error) => {
+            Effect.catchTag(
+              "Vcs.InitializeError",
+              (error): Effect.Effect<void, InvalidRequestError | ServiceUnavailableError | VcsInitNotSupportedError> => {
+              // ANDROID PORT: "already has version control" is the desired
+              // end state, not a failure. The Changes UI offers Create
+              // whenever its cached project record lacks vcs, which can
+              // disagree with the filesystem (stale record, parent repo,
+              // a marker the resolver could not read). Treat conflict as
+              // success and fall through to re-resolve below so the record
+              // and UI converge instead of contradicting each other.
+              if (error.kind === "conflict") return Effect.void
               if (error.kind === "missing")
-                return new InvalidRequestError({ message: "Project directory does not exist", field: "location" })
-              if (error.kind === "conflict")
-                return new ConflictError({ message: "Project already has version control", resource: directory })
+                return Effect.fail(
+                  new InvalidRequestError({ message: "Project directory does not exist", field: "location" }),
+                )
               if (error.kind === "unknown")
-                return new InvalidRequestError({
-                  message: "Unknown VCS provider",
-                  field: "provider",
-                })
+                return Effect.fail(
+                  new InvalidRequestError({
+                    message: "Unknown VCS provider",
+                    field: "provider",
+                  }),
+                )
               if (error.kind === "unsupported")
-                return new VcsInitNotSupportedError({
-                  providerID,
-                  message: "VCS provider does not support initialization",
-                })
-              return new ServiceUnavailableError({ service: providerID, message: "VCS initialization failed" })
-            }),
+                return Effect.fail(
+                  new VcsInitNotSupportedError({
+                    providerID,
+                    message: "VCS provider does not support initialization",
+                  }),
+                )
+                return Effect.fail(
+                  new ServiceUnavailableError({ service: providerID, message: "VCS initialization failed" }),
+                )
+              },
+            ),
           )
           const resolved = yield* project.resolve(directory)
           if (!resolved.vcs)

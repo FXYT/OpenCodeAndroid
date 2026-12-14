@@ -51,7 +51,6 @@ class MainActivity : Activity() {
     private lateinit var container: FrameLayout
     private lateinit var splashLogo: ImageView
     private lateinit var splashError: TextView
-    private lateinit var splashStatus: TextView
     private lateinit var splashRetry: Button
     private var splashPulse: android.animation.ValueAnimator? = null
     private lateinit var webview: WebView
@@ -204,20 +203,10 @@ class MainActivity : Activity() {
             splashError,
             FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
-        // Startup state surface: plain-language phase under the mark, and a
-        // Retry affordance that only appears after a genuinely failed boot
-        // (health deadline exhausted), never as a bare delay-based error page.
-        splashStatus = TextView(this).apply {
-            text = getString(R.string.splash_starting)
-            textSize = 14f
-            setTextColor(getColor(R.color.splash_text))
-            gravity = Gravity.CENTER
-            translationY = 64 * dp
-        }
-        container.addView(
-            splashStatus,
-            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
-        )
+        // Startup surface mirrors the official desktop LoadingSplash: the
+        // pulsing mark only, no status text. A Retry affordance appears
+        // only after a genuinely failed boot (health deadline exhausted),
+        // never as a bare delay-based error page.
         splashRetry = Button(this).apply {
             text = getString(R.string.splash_retry)
             translationY = 150 * dp
@@ -228,6 +217,8 @@ class MainActivity : Activity() {
             splashRetry,
             FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
+        // Keep the failed-boot line comfortably clear of the centered mark.
+        splashError.translationY = 96 * dp
         // The page's notify() (original UI platform layer) posts momentary
         // notifications when sessions finish; SDK 33+ requires the runtime
         // permission. The engine foreground-service notification is shown
@@ -457,14 +448,14 @@ class MainActivity : Activity() {
                 }
                 // Gate in flight for a new lifetime: hide the frozen page
                 // behind the splash instead of leaving a dead UI visible.
-                showSplash(if (loadedOnce) R.string.splash_restarting else R.string.splash_starting)
+                showSplash()
                 startHealthGate(url, password)
                 handler.postDelayed(this, 500)
                 return
             }
             // No engine lifetime published (booting, dead, or restarting
             // under the supervisor's backoff): keep the splash surface up.
-            showSplash(if (loadedOnce) R.string.splash_restarting else R.string.splash_starting)
+            showSplash()
             if (loadedOnce) {
                 // A mid-session restart cycle is not a failed boot: restart
                 // the deadline clock so FAILED only ever surfaces on first
@@ -489,14 +480,11 @@ class MainActivity : Activity() {
         webview.loadUrl(authUrl(url, password))
     }
 
-    /** Splash over (or instead of) the page: logo, phase text, pulse. */
-    private fun showSplash(statusRes: Int) {
+    /** Splash over (or instead of) the page: pulsing mark only, like desktop. */
+    private fun showSplash() {
         splashLogo.visibility = View.VISIBLE
-        splashStatus.setText(statusRes)
-        splashStatus.visibility = View.VISIBLE
         splashPulse?.resume()
         container.bringChildToFront(splashLogo)
-        container.bringChildToFront(splashStatus)
         container.bringChildToFront(splashError)
         container.bringChildToFront(splashRetry)
         if (::webview.isInitialized) webview.visibility = View.GONE
@@ -505,7 +493,6 @@ class MainActivity : Activity() {
     private fun hideSplash() {
         splashPulse?.cancel()
         splashLogo.visibility = View.GONE
-        splashStatus.visibility = View.GONE
         splashError.visibility = View.GONE
         splashRetry.visibility = View.GONE
     }
@@ -529,7 +516,7 @@ class MainActivity : Activity() {
         healthReadyFor = null
         lastLoaded = null
         EngineService.start(this)
-        showSplash(R.string.splash_starting)
+        showSplash()
         armSync(0)
     }
 
@@ -620,7 +607,7 @@ class MainActivity : Activity() {
             healthReadyFor = null
             healthGeneration += 1
             startupStartedAt = SystemClock.uptimeMillis()
-            showSplash(R.string.splash_restarting)
+            showSplash()
             armSync(0)
         }
     }

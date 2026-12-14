@@ -396,6 +396,8 @@ const layer = Layer.effect(
     })
 
     const repositoryArgs = (repository: Repository, args: string[]) => [
+      // ANDROID PORT: trust local repositories (see plugin/vcs/git.ts cfg).
+      ...(process.platform === "android" ? ["-c", "safe.directory=*"] : []),
       "--git-dir",
       repository.gitDirectory,
       "--work-tree",
@@ -1417,7 +1419,14 @@ const layer = Layer.effect(
       cwd = repository.worktree,
     ) {
       const result = yield* proc
-        .run(ChildProcess.make(gitExecutable(), args, { cwd, extendEnv: true, stdin: "ignore" }))
+        .run(
+          ChildProcess.make(
+            gitExecutable(),
+            // ANDROID PORT: trust local repositories (see plugin/vcs/git.ts cfg).
+            process.platform === "android" ? ["-c", "safe.directory=*", ...args] : args,
+            { cwd, extendEnv: true, stdin: "ignore" },
+          ),
+        )
         .pipe(
           Effect.mapError(
             (cause) => new WorktreeError({ operation, directory: worktreeDirectory, message: cause.message, cause }),
@@ -1514,7 +1523,8 @@ function run(cwd: string, proc: AppProcess.Interface, args: string[]) {
 function execute(cwd: string, proc: AppProcess.Interface, args: string[]) {
   return proc
     .run(
-      ChildProcess.make(gitExecutable(), args, {
+      // ANDROID PORT: trust local repositories (see plugin/vcs/git.ts cfg).
+      ChildProcess.make(gitExecutable(), process.platform === "android" ? ["-c", "safe.directory=*", ...args] : args, {
         cwd,
         extendEnv: true,
         stdin: "ignore",

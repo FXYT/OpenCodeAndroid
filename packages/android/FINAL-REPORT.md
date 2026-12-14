@@ -837,3 +837,61 @@ update this app?" → Update (`e2e-01…03.png`). Result: `versionCode=8`,
 `base.apk` SHA-256 byte-identical to the published universal asset
 (`cd366cd7b9ced8588909800837df78875c2f6e0090822cccb2380adcdd024bd9`), About
 shows v2.3.2 (`e2e-04.png`), Home + "Terminal test" session intact.
+
+---
+
+## 18. Deep-audit cycle record (2026-12-14) — master register addendum
+
+Full re-audit against current source + live device. Supersedes §14 rows
+where marked. Evidence screenshots in `test-screenshots/`.
+
+| # | Requirement | Implementation now | Root cause (where broken) | Evidence | Status |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Startup text | Mark-only pulsing splash (official desktop `LoadingSplash` parity); error+Retry only on failed boot | Android-only status strings (`splash_starting`/`splash_restarting`) | Source; old text removed | Fixed (pending final visual confirm on RC) |
+| 2 | Startup gate | Authenticated `/api/info` gate, supervisor respawn, main-frame recovery | §17.1 | §17.1 logs/photos | Completed (emulator) |
+| 3 | Git VCS contradiction | safe.directory=`*` on Android (provider cfg, core exec/worktree/repo args, staged system gitconfig); init conflict = success + re-resolve | git “dubious ownership” (exit 128) on media_rw-owned shared-storage repos → discover/resolve missed `.git` → DB record had no `vcs` → UI offered Create → init conflicted (409) or 503 after creating repo | Reproduced live (`git-10/11.png`); after fix: init 204 (twice), resolve `global`+branch, status/diff correct, Changes shows a.txt (`git-08.png`) | Fixed + verified (emulator) |
+| 4 | Git status/diff/stage/commit | Adapter via embedded libgit.so | Same ownership cause (#3) | Terminal add/commit/log/status exit 0 (`term-09.png`); API diff patches | Completed (emulator) |
+| 5 | Preview: files | Pierre/shiki-js fallback (§16) | Chrome 109 wasm refusal | §9/§16 | Completed (emulator) |
+| 6 | Preview: HTML files | Sandboxed iframe; Android uses `srcdoc` | WebView 109 never paints sandboxed blob:/data: subframe docs (blank pane); srcdoc renders | Before blank (`prev-03/04.png`), data-URL blank (`prev-06.png`), srcdoc renders (`prev-07.png`); fixed build renders `hello-preview` (`prev-08.png`) | Fixed + verified |
+| 7 | Preview: live URL/dev server | Native `PreviewActivity` (loopback-only, no JS bridge, reload/close, outward links → system) via `Bridge.openBrowser` | Upstream pane is desktop-Electron/CDP only; Android had external-browser fallback only | Second engine on :8812 served 200; preview opened its UI (`prev-20/21.png`), close returns cleanly | Implemented + verified (emulator, loopback) |
+| 8 | Terminal commands | mksh + PTY broker (token auth) | — | `mkdir/touch/cat/ls/cp/mv/grep/find/chmod/rm`, redirects, env, exit codes (`term-08.png`); pipes/Ctrl+C/D (§17.4); Git HTTPS (§17.4) | Completed (emulator) |
+| 9 | Toolchains Python/Node/Rust/C++ | Not bundled | W^X at targetSdk 36: only APK `lib*.so` in nativeLibraryDir may exec; writable-storage ELF/interpreter binaries are refused by the kernel. Legit shape would be signed `lib*.so` runtimes (hundreds of MB each) shipped in-APK — assessed, not shippable responsibly this cycle. `which python3 node rustc gcc g++` empty on-device; no fake installs shown | §17.4 + release notes | Blocked by platform (documented) |
+| 10 | Workspace/SAF | SAF picker + persisted grant; new terminals use it, existing keep cwd | — | Documents switch + restore (§17.4) | Completed (emulator) |
+| 11 | Prompt | Short `~/… $` via prompt fn; real cwd intact | — | `~/workspace`, `~/Documents`, `~/privtest/t $` | Completed |
+| 12 | Notifications/FGS | Policy promote/demote (§17.2) | — | §17.2 matrix | Completed (emulator) |
+| 13 | Updates | Auto-checks + persisted pending + notifications (§17.3) | — | Live notify 2.3.2 + E2E 2.3.1→2.3.2 (§17.8) | Completed (emulator) |
+| 14 | Clipboard | Word-select on long-press + bridge-first (§17.5) | Ghostty mouseup clear + WebView clipboard quirks | Round-trip (`clip-17/18.png`) | Completed (emulator) |
+| 15 | Perf/size | No-bytecode engine, R8/shrink, per-ABI splits | — | §17.7 sizes/measures; no separable hotspot justified new native code (PTY already C) | Measured; no Rust/C++ added (justified) |
+| 16 | Security | Per-lifetime tokens, loopback, broker auth, WebView hardening, scrubbed logs, release-key CI secret | §17.6 | §17.6 + 401/200 rotation proof | Partially implemented (Keystore API-key store deferred — see §18.1) |
+| 17 | About/branding | Approved design unchanged; website via GitHub-hosted `website.json` | — | §16.5 + approval | Completed |
+| 18 | Package ID | `ai.opencode.android` retained | Changing it would break update continuity/data for zero user benefit | §12 | Assessed: keep |
+| 19 | Physical ARM64 / API 26–28, 34–36 | — | Redmi offline throughout | `adb devices` (emulator only) | **Blocked (no hardware)** |
+
+### 18.1 Security audit notes (this cycle)
+
+- Loopback-only bind verified in `/proc/net/tcp`; engine creds rotate per
+  lifetime; updater verifies SHA-256 + signer + version before install;
+  CI signing key only as Actions secret; no secrets in repo (scan clean
+  at publish time).
+- Residual risks: API keys in engine app-private storage (Keystore-backed
+  sealing deferred — engine owns the files; a shell-side wrapper would
+  need engine cooperation), debug-identity release cert (intentional, for
+  update continuity), RE resistance is best-effort only.
+- Token in the user-reported screenshot: bounded to that engine lifetime
+  and loopback; rotation = engine respawn (proven 401 for old token).
+
+### 18.2 Performance/size notes
+
+Cold ready ≈18–22 s on the 2 GB AVD (engine image dominates); app PSS
+≈82 MB, engine ≈322 MB at idle this cycle. No measurable bottleneck
+justified new Rust/C++ surface: startup is dominated by the Bun engine
+image, PTY is already native C, and search/index paths are upstream JS
+over the same engine.
+
+### 18.3 Remaining blockers (honest)
+
+Physical ARM64 + non-33 API levels unverified (no hardware). Toolchains
+blocked by W^X (above). Provider streaming untested (no credentials).
+Desktop browser-pane parity (element picking/comments/CDP) is
+Electron-only upstream; Android gets the native loopback preview +
+file/HTML preview instead — closest genuine surface, documented.

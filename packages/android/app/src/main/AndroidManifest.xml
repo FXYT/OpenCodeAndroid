@@ -56,6 +56,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Live preview for loopback dev servers. Not exported: only the
+             shell's own bridge (same task) may open it, with a loopback URL. -->
+        <activity
+            android:name=".PreviewActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode|fontScale"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <receiver
             android:name=".UpdateResultReceiver"
             android:exported="false" />

@@ -440,7 +440,16 @@ export PS1
         // configuration in charge once it exists (`git config --global` via the
         // shell tool writes to HOME, which overrides this).
         gitconfig = File(getFilesDir(), "gitconfig-system")
-        gitconfig.writeText("[user]\n    name = OpenCode\n    email = opencode@localhost\n")
+        // safe.directory: repositories on shared storage are owned by
+        // media_rw, never the app UID, so git's dubious-ownership check
+        // (CVE-2022-24765) rejects them with exit 128 while in-app Git
+        // status/diff appear to work through other paths. The engine only
+        // ever serves this device owner. The core also passes
+        // -c safe.directory=* for repo-scoped invocations; this covers
+        // discovery rev-parse and shells the user starts by hand.
+        gitconfig.writeText(
+            "[user]\n    name = OpenCode\n    email = opencode@localhost\n[safe]\n    directory = *\n",
+        )
         // Mozilla's CA bundle for HTTPS remotes: libcurl, built with mbedTLS,
         // has no certificate search path of its own and Git passes this file
         // through as CURLOPT_CAINFO.

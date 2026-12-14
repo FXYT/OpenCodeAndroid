@@ -177,6 +177,13 @@ const cfg = [
   "core.symlinks=true",
   "-c",
   "core.quotepath=false",
+  // ANDROID PORT: every repository the user opens lives on shared storage
+  // owned by media_rw, never by the app UID, so git's dubious-ownership
+  // protection (CVE-2022-24765) rejects all of them (exit 128) while the
+  // same commands succeed in app-private storage. The engine only ever
+  // serves the device owner, so trust local repositories here. Desktop
+  // keeps upstream behaviour (no safe.directory override).
+  ...(process.platform === "android" ? (["-c", "safe.directory=*"] as const) : []),
 ] as const
 
 const kind = (code: string): Kind => {

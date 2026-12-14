@@ -625,12 +625,21 @@ function ArtifactFrame(props: { path: string; content: FileContent; kind: "pdf" 
   const url = createMediaUrl(() => props.content)
   // PDF Open Parameters: start with the thumbnail pane closed and the page fitted to the pane width.
   const src = () => (props.kind === "pdf" ? `${url()}#navpanes=0&view=FitH` : url())
+  // ANDROID PORT: WebView 109 never paints a sandboxed blob:/data: document
+  // (the pane stays blank while srcdoc renders fine — verified on device).
+  // Inline the document instead; the frame keeps the same sandbox, so the
+  // page still runs as an opaque origin with no app storage access.
+  const androidHtml =
+    props.kind === "html" && props.content.url === undefined && /Android/.test(navigator.userAgent)
+      ? () => new TextDecoder().decode(bytesFromContent(props.content))
+      : undefined
 
   return (
     <iframe
       class="block h-full w-full flex-1 border-0 bg-white"
       title={getFilename(props.path)}
-      src={src()}
+      src={androidHtml ? undefined : src()}
+      srcdoc={androidHtml?.()}
       // The PDF viewer is Chromium's own and does not run in a sandboxed frame. HTML runs as an
       // opaque origin: no app storage, cookies, or credentialed requests reach it.
       sandbox={props.kind === "html" ? "allow-scripts allow-popups allow-forms allow-modals" : undefined}
