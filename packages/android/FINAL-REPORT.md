@@ -895,3 +895,28 @@ blocked by W^X (above). Provider streaming untested (no credentials).
 Desktop browser-pane parity (element picking/comments/CDP) is
 Electron-only upstream; Android gets the native loopback preview +
 file/HTML preview instead — closest genuine surface, documented.
+
+### 18.4 Published-artifact verification (addendum, 2026-12-15)
+
+CI [run 49311172554](https://github.com/FXYT/OpenCodeAndroid/actions/runs/49311172554)
+succeeded; [release 2.4.0](https://github.com/FXYT/OpenCodeAndroid/releases/tag/2.4.0)
+published 2026-12-14T14:42:39Z from `e4094a9`:
+
+| Asset | Bytes | SHA-256 |
+| --- | --- | --- |
+| `OpenCode-2.4.0-universal.apk` | 175,917,403 | `c6861b1ee72576e2f60a3f1d7a2a6a4979f02733bb60cf14600f6d25334e5638` |
+| `OpenCode-2.4.0-x86_64.apk` | 89,446,384 | `459b229412498928d5f90741b87e2c9a8b0c99ccae043a129fbed615ac843db7` |
+| `OpenCode-2.4.0-arm64-v8a.apk` | 86,677,503 | `716af635a2d87d5bd0156ad202dfa57abc58615f22e938e36570b0c1192ff507` |
+
+Locally re-verified: universal hash = `SHA256SUMS.txt` = GitHub digest;
+certificate `32b44b2d…a50f9f89a9fa29bcb65cb450`; badging
+`versionCode='9'`, `versionName='2.4.0'`. Universal +4,096 B vs 2.3.2.
+
+**Updater E2E 2.3.2 → 2.4.0 (published artifacts):** installed published
+2.3.2 universal (hash-verified `cd366cd7…`), Check now discovered 2.4.0,
+downloaded 175,917,403 B in-app (SHA-256/signature/version guards passed),
+PackageInstaller confirmed (`e2e240-01/02.png`). Result: `versionCode=9`,
+`firstInstallTime` preserved (2026-12-03), installed `base.apk` SHA-256
+byte-identical to the published universal asset. Splash on the published
+build is mark-only (`splash240-01.png`, no status text); About shows
+v2.4.0. Row #1 in the register above is therefore fully verified.
