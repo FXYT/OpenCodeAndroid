@@ -1,0 +1,6 @@
+Contact: https://github.com/FXYT/OpenCodeAndroid/security/advisories/new
+Contact: https://t.me/OpenCodeAndroid
+Expires: 2027-06-01T00:00:00Z
+Preferred-Languages: en, hi
+# Report security issues privately via the channels above. Please do not open
+# public GitHub issues for vulnerabilities.
