@@ -252,6 +252,8 @@ ZLIB_PATH = $sysroot
 # Linux default (CSPRNG_METHOD = getrandom from config.mak.uname) does not
 # link, so use wrapper.c's /dev/urandom CSPRNG fallback.
 CSPRNG_METHOD = /dev/urandom
+# Bionic folds pthreads into libc; there is no libpthread to link.
+PTHREAD_LIBS =
 EXTLIBS += -lmbedtls -lmbedx509 -lmbedcrypto
 EOF
     make -C "$git_src" -j"$(nproc)" git git-remote-http
