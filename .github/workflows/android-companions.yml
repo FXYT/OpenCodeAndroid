@@ -1,0 +1,80 @@
+name: Android companions (16 KB)
+
+# Rebuilds the bundled ripgrep and Git companion ELFs with 16 KB page-size
+# program headers (Android 15+ 16 KB devices) and uploads them as an artifact.
+# The staged binaries are committed into packages/android/app/src/main/jniLibs
+# and pinned in packages/android/companions.sha256 by the release process.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-companions
+  cancel-in-progress: false
+
+jobs:
+  companions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install Rust with both musl targets
+        run: |
+          set -euo pipefail
+          command -v rustup
+          rustup toolchain install 1.97.1 --profile minimal \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      - name: Install Zig 0.14.1
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" \
+            "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "ZIG=$RUNNER_TEMP/zig-x86_64-linux-0.14.1/zig" >> "$GITHUB_ENV"
+
+      - name: Configure the preinstalled Android SDK and install NDK r27
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK" ]; then echo "Android SDK not found at $SDK" >&2; exit 1; fi
+          SM=$(find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort | tail -1)
+          if [ -z "$SM" ]; then echo "sdkmanager not found under $SDK" >&2; exit 1; fi
+          yes | "$SM" --licenses >/dev/null || true
+          "$SM" --install "ndk;27.0.12077973" "cmake;3.22.1"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LLVM_BIN=$SDK/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Build ripgrep and Git companions for 16 KB pages
+        working-directory: packages/android
+        run: bash script/build-companions-16k.sh
+
+      - name: Verify ELF page alignment and hash companions
+        working-directory: packages/android
+        run: |
+          set -euo pipefail
+          python3 script/check-elf-16k.py app/src/main/jniLibs/*/*.so
+          sha256sum app/src/main/jniLibs/*/*.so | tee companions-16k.sha256
+
+      - name: Upload companions
+        uses: actions/upload-artifact@v4
+        with:
+          name: companions-16k
+          path: |
+            packages/android/app/src/main/jniLibs/*/*.so
+            packages/android/companions-16k.sha256
+          if-no-files-found: error
