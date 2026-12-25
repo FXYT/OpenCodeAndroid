@@ -170,6 +170,21 @@ if [[ "${SKIP_GIT:-0}" != "1" ]]; then
     local curl_src="$GIT_CACHE/srcs/curl-$CURL_VERSION"
     local git_src="$GIT_CACHE/srcs/git-$GIT_VERSION"
 
+    # Bionic has no pthread cancellation (pthread_setcancelstate is absent).
+    # Git's atfork guard in run-command.c calls it unconditionally when
+    # pthreads are enabled; report success, since there is nothing to cancel.
+    local compat="$GIT_CACHE/shims/bionic-compat.h"
+    mkdir -p "$(dirname "$compat")"
+    cat > "$compat" <<'EOF'
+#ifndef PTHREAD_CANCEL_DISABLE
+#define PTHREAD_CANCEL_DISABLE 0
+#endif
+#ifndef PTHREAD_CANCEL_ENABLE
+#define PTHREAD_CANCEL_ENABLE 0
+#endif
+#define pthread_setcancelstate(state, oldstate) 0
+EOF
+
     echo "== git deps $abi: zlib $ZLIB_VERSION =="
     mkdir -p "$build/zlib"
     local c obj
@@ -217,7 +232,7 @@ if [[ "${SKIP_GIT:-0}" != "1" ]]; then
 CC = $cc
 AR = $LLVM/llvm-ar
 RANLIB = $LLVM/llvm-ranlib
-CFLAGS = -O2 -fPIC -I$sysroot/include
+CFLAGS = -O2 -fPIC -I$sysroot/include -include $compat
 LDFLAGS = -L$sysroot/lib ${PAGE_LD_FLAGS[*]}
 NO_GETTEXT = YesPlease
 NO_TCLTK = YesPlease
