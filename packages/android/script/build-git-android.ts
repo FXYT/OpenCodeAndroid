@@ -120,7 +120,7 @@ console.log("sources: all pins verified including assets/cacert.pem")
 const ndk = process.env.ANDROID_NDK_LLVM_BIN ?? path.join(
   process.env.LOCALAPPDATA ?? "", "Android", "Sdk", "ndk", "27.1.12297006",
   "toolchains", "llvm", "prebuilt", process.platform === "win32" ? "windows-x86_64" : "linux-x86_64", "bin")
-const strip = path.join(ndk, "llvm-strip.exe")
+const strip = path.join(ndk, process.platform === "win32" ? "llvm-strip.exe" : "llvm-strip")
 if (!existsSync(strip)) throw new Error(`llvm-strip missing at ${strip}`)
 
 const only = process.argv.find((arg) => arg.startsWith("--abi="))?.slice("--abi=".length)
