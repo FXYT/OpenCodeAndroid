@@ -248,6 +248,10 @@ NO_INSTALL_HARDLINKS = YesPlease
 CURLDIR = $sysroot
 CURL_LDFLAGS = -lcurl
 ZLIB_PATH = $sysroot
+# Bionic only exposes getrandom(2) from API 28 and minSdk is 26; Git's
+# Linux default (CSPRNG_METHOD = getrandom from config.mak.uname) does not
+# link, so use wrapper.c's /dev/urandom CSPRNG fallback.
+CSPRNG_METHOD = /dev/urandom
 EXTLIBS += -lmbedtls -lmbedx509 -lmbedcrypto
 EOF
     make -C "$git_src" -j"$(nproc)" git git-remote-http
