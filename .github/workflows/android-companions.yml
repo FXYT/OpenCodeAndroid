@@ -28,24 +28,15 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - name: Install Rust with both musl targets
+      - name: Install Rust with both Android targets
         run: |
           set -euo pipefail
           command -v rustup
           rustup toolchain install 1.97.1 --profile minimal \
-            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+            --target x86_64-linux-android --target aarch64-linux-android
           rustup default 1.97.1
           rustc --version
           cargo --version
-
-      - name: Install Zig 0.14.1
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"
-          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "ZIG=$RUNNER_TEMP/zig-x86_64-linux-0.14.1/zig" >> "$GITHUB_ENV"
 
       - name: Configure the preinstalled Android SDK and install NDK r27
         run: |

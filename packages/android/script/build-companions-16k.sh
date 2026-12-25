@@ -2,21 +2,25 @@
 # Rebuilds the bundled companion executables for Android with 16 KB page
 # alignment (required on Android 15+ devices with 16 KB memory pages).
 #
-#   librg.so         ripgrep 15.2.0  (musl static, PCRE2 + jemalloc)
-#   libgit.so        Git 2.56.0      (musl static, mbedTLS + curl)
+#   librg.so         ripgrep 15.2.0  (PCRE2, Android NDK / bionic)
+#   libgit.so        Git 2.56.0      (mbedTLS + curl, Android NDK / bionic)
 #   libgitremote.so  git-remote-http 2.56.0
 #
-# The official ripgrep 15.2.0 musl releases and the 2.4.0 Git cross-builds
-# link with 4 KB (or misaligned RELRO) program headers. This script rebuilds
-# them from the same pinned sources with
+# The 2.4.0 companions used 4 KB (or misaligned RELRO) program headers, and
+# Zig/musl static builds cannot be used either: musl's mallocng brk allocator
+# assumes 4 KB pages on a 16 KB kernel (alloc_meta() mmaps a 4 KB PROT_NONE
+# guard that the kernel rounds up to 16 KB, covering the heap it is about to
+# use) and crashes before main. Every companion is therefore rebuilt against
+# Android's bionic libc with the NDK r27 toolchain, targeting the app's
+# minSdk 26, with
 #   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro -Wl,-z,now
-# and verifies every output with script/check-elf-16k.py.
+# and verified with script/check-elf-16k.py.
 #
 # Run on Linux (the android-companions workflow runs it on ubuntu-latest):
-#   ZIG=/path/to/zig-0.14.1 /path/to/ANDROID_NDK_LLVM_BIN bash script/build-companions-16k.sh [abi ...]
-# Requirements: rustup + rustc 1.97.1, zig 0.14.1, GNU make, CMake >= 3.22,
-# curl, tar, sha256sum, NDK r27 llvm-{ar,ranlib,strip}, bun (for the final
-# Git staging step that re-verifies every source pin).
+#   ANDROID_NDK_LLVM_BIN=/path/to/ndk/.../bin bash script/build-companions-16k.sh [abi ...]
+# Requirements: rustup + rustc 1.97.1 with the aarch64-linux-android and
+# x86_64-linux-android targets, NDK r27, GNU make, CMake >= 3.22, curl, tar,
+# sha256sum, bun (for the final Git staging step that re-verifies every pin).
 #
 # ABI arguments default to both "arm64-v8a" and "x86_64". Set SKIP_RG=1 or
 # SKIP_GIT=1 to rebuild only one component (handy for iterating).
@@ -26,10 +30,10 @@ ANDROID_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 JNI="$ANDROID_DIR/app/src/main/jniLibs"
 CACHE="$ANDROID_DIR/.cache/companions-16k"
 GIT_CACHE="$ANDROID_DIR/.cache/git-build"
-ZIG="${ZIG:?set ZIG to the zig 0.14.1 executable}"
 
+ANDROID_API=26
 PAGE_LD_FLAGS=(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro -Wl,-z,now)
-CARGO_LD_FLAGS="-C link-arg=-z -C link-arg=max-page-size=16384 -C link-arg=-z -C link-arg=common-page-size=16384 -C link-arg=-z -C link-arg=relro -C link-arg=-z -C link-arg=now"
+CARGO_LD_FLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C link-arg=-Wl,-z,relro -C link-arg=-Wl,-z,now"
 
 RG_VERSION=15.2.0
 RG_SOURCE_SHA256=7605249d3eb0d5f170e3414498e3344e26b1e7a147aec518b57090b80036a562
@@ -59,6 +63,22 @@ for tool in llvm-ar llvm-ranlib llvm-strip; do
     exit 1
   fi
 done
+NDK_ROOT="$(cd "$LLVM/../../../../.." && pwd)"
+NDK_CMAKE="$NDK_ROOT/build/cmake/android.toolchain.cmake"
+if [[ ! -f "$NDK_CMAKE" ]]; then
+  echo "missing NDK CMake toolchain file at $NDK_CMAKE" >&2
+  exit 1
+fi
+
+# $1 = Android clang triple prefix (aarch64-linux-android | x86_64-linux-android)
+ndk_cc() {
+  local cc="$LLVM/$1$ANDROID_API-clang"
+  if [[ ! -x "$cc" ]]; then
+    echo "missing NDK clang wrapper $cc" >&2
+    exit 1
+  fi
+  printf '%s\n' "$cc"
+}
 
 abis=("$@")
 if [[ ${#abis[@]} -eq 0 ]]; then abis=(arm64-v8a x86_64); fi
@@ -84,28 +104,20 @@ if [[ "${SKIP_RG:-0}" != "1" ]]; then
   [[ -d "$RG_SRC" ]] || tar -xzf "$RG_TAR" -C "$CACHE"
 
   build_rg() {
-    local abi="$1" triple="$2" zig_target="$3"
-    local wrapper="$CACHE/zigcc-$zig_target"
-    cat > "$wrapper" <<EOF
-#!/usr/bin/env bash
-args=()
-for a in "\$@"; do
-  case "\$a" in --target=*|-target=*) ;; *) args+=("\$a") ;; esac
-done
-exec "$ZIG" cc --target=$zig_target "\${args[@]}"
-EOF
-    chmod +x "$wrapper"
+    local abi="$1" triple="$2"
+    local cc
+    cc="$(ndk_cc "$triple")"
     local key="${triple//-/_}"
     local upper="${triple^^}"
     upper="${upper//-/_}"
-    echo "== ripgrep $RG_VERSION $abi ($triple) =="
+    echo "== ripgrep $RG_VERSION $abi ($triple, NDK bionic API $ANDROID_API) =="
     (
       cd "$RG_SRC"
       env \
-        "CC_$key=$wrapper" \
+        "CC_$key=$cc" \
         "AR_$key=$LLVM/llvm-ar" \
         "RANLIB_$key=$LLVM/llvm-ranlib" \
-        "CARGO_TARGET_${upper}_LINKER=rust-lld" \
+        "CARGO_TARGET_${upper}_LINKER=$cc" \
         "CARGO_TARGET_${upper}_RUSTFLAGS=$CARGO_LD_FLAGS" \
         cargo build --locked --profile release-lto --features pcre2 --target "$triple" --bin rg
     )
@@ -115,8 +127,8 @@ EOF
 
   for abi in "${abis[@]}"; do
     case "$abi" in
-      arm64-v8a) build_rg "$abi" aarch64-unknown-linux-musl aarch64-linux-musl ;;
-      x86_64) build_rg "$abi" x86_64-unknown-linux-musl x86_64-linux-musl ;;
+      arm64-v8a) build_rg "$abi" aarch64-linux-android ;;
+      x86_64) build_rg "$abi" x86_64-linux-android ;;
       *) echo "unknown ABI: $abi" >&2; exit 2 ;;
     esac
   done
@@ -145,38 +157,33 @@ if [[ "${SKIP_GIT:-0}" != "1" ]]; then
   ls -d "$GIT_CACHE/srcs"/* >/dev/null
 
   build_git() {
-    local abi="$1" arch="$2" zig_target="$3"
+    local abi="$1" arch="$2" ndk_triple="$3"
     local build="$CACHE/build/git-$arch"
     local sysroot="$GIT_CACHE/sysroot-$arch"
+    local cc
+    cc="$(ndk_cc "$ndk_triple")"
     rm -rf "$build" "$sysroot"
-    mkdir -p "$build" "$sysroot/lib" "$sysroot/include" "$GIT_CACHE/shims" "$GIT_CACHE/out/$arch"
+    mkdir -p "$build" "$sysroot/lib" "$sysroot/include" "$GIT_CACHE/out/$arch"
 
     local zlib="$GIT_CACHE/srcs/zlib-$ZLIB_VERSION"
     local mbed="$GIT_CACHE/srcs/mbedtls-$MBEDTLS_VERSION"
     local curl_src="$GIT_CACHE/srcs/curl-$CURL_VERSION"
     local git_src="$GIT_CACHE/srcs/git-$GIT_VERSION"
-    local shim="$GIT_CACHE/shims/$arch-cc"
-    cat > "$shim" <<EOF
-#!/usr/bin/env bash
-exec "$ZIG" cc --target=$zig_target "\$@"
-EOF
-    chmod +x "$shim"
 
     echo "== git deps $abi: zlib $ZLIB_VERSION =="
     mkdir -p "$build/zlib"
     local c obj
     for c in "$zlib"/*.c; do
       obj="$build/zlib/$(basename "${c%.c}").o"
-      "$ZIG" cc --target="$zig_target" -O2 -fPIC -DZ_HAVE_UNISTD_H -c "$c" -o "$obj"
+      "$cc" -O2 -fPIC -DZ_HAVE_UNISTD_H -c "$c" -o "$obj"
     done
     "$LLVM/llvm-ar" rcs "$sysroot/lib/libz.a" "$build"/zlib/*.o
     install -m 644 "$zlib/zlib.h" "$zlib/zconf.h" "$sysroot/include/"
 
     echo "== git deps $abi: mbedTLS $MBEDTLS_VERSION =="
     cmake -S "$mbed" -B "$build/mbedtls" \
-      -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR="$arch" \
-      -DCMAKE_C_COMPILER="$shim" \
-      -DCMAKE_AR="$LLVM/llvm-ar" -DCMAKE_RANLIB="$LLVM/llvm-ranlib" \
+      -DCMAKE_TOOLCHAIN_FILE="$NDK_CMAKE" \
+      -DANDROID_ABI="$abi" -DANDROID_PLATFORM="android-$ANDROID_API" \
       -DCMAKE_BUILD_TYPE=Release \
       -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF \
       -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
@@ -187,9 +194,8 @@ EOF
 
     echo "== git deps $abi: curl $CURL_VERSION =="
     cmake -S "$curl_src" -B "$build/curl" \
-      -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR="$arch" \
-      -DCMAKE_C_COMPILER="$shim" \
-      -DCMAKE_AR="$LLVM/llvm-ar" -DCMAKE_RANLIB="$LLVM/llvm-ranlib" \
+      -DCMAKE_TOOLCHAIN_FILE="$NDK_CMAKE" \
+      -DANDROID_ABI="$abi" -DANDROID_PLATFORM="android-$ANDROID_API" \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$sysroot" \
       -DBUILD_SHARED_LIBS=OFF -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
       -DCURL_USE_MBEDTLS=ON \
@@ -208,10 +214,11 @@ EOF
     echo "== git $GIT_VERSION $abi =="
     make -C "$git_src" clean >/dev/null 2>&1 || true
     cat > "$git_src/config.mak" <<EOF
-CC = $ZIG cc --target=$zig_target
+CC = $cc
 AR = $LLVM/llvm-ar
+RANLIB = $LLVM/llvm-ranlib
 CFLAGS = -O2 -fPIC -I$sysroot/include
-LDFLAGS = -static -L$sysroot/lib ${PAGE_LD_FLAGS[*]}
+LDFLAGS = -L$sysroot/lib ${PAGE_LD_FLAGS[*]}
 NO_GETTEXT = YesPlease
 NO_TCLTK = YesPlease
 NO_PERL = YesPlease
@@ -235,8 +242,8 @@ EOF
 
   for abi in "${abis[@]}"; do
     case "$abi" in
-      arm64-v8a) build_git "$abi" aarch64 aarch64-linux-musl ;;
-      x86_64) build_git "$abi" x86_64 x86_64-linux-musl ;;
+      arm64-v8a) build_git "$abi" aarch64 aarch64-linux-android ;;
+      x86_64) build_git "$abi" x86_64 x86_64-linux-android ;;
       *) echo "unknown ABI: $abi" >&2; exit 2 ;;
     esac
   done
