@@ -1039,10 +1039,12 @@ files in tree.
   checked per APK; no new permissions or WebView changes. Residual risks
   unchanged from §18.1 (engine-owned API keys in app-private storage, debug
   signing identity for update continuity, best-effort RE resistance).
-- Performance: startup unchanged (engine startup dominates; measured ~20-49 s
-  on the 4 KB emulator under test load); companions start with 0 additional
-  shared libraries beyond bionic libc/libdl; zlib-9 recompression adds a
-  one-time ~20 s in CI per APK.
+- Performance: the 2.5.0 changes add no startup latency beyond the existing
+  engine boot (the engine ELF is unchanged; companions are spawned on demand).
+  Companions have no dynamic dependencies beyond bionic `libc.so`/`libdl.so`;
+  zlib-9 recompression adds a one-time ~20 s in CI per APK. No Rust/C++ code
+  was added to the app shell; `libopencodepty.so` is unchanged in logic and
+  only relinked with 16 KB/RELRO flags.
 - Size: companion sizes are listed in 19.2 (x86_64: librg 5,408,904 ->
   4,927,856 B in 2.4.0 -> 2.5.0; git grew from 4,083,008 -> 4,288,944 B and
   gitremote 3,981,064 -> 4,132,472 B because bionic static archives replace

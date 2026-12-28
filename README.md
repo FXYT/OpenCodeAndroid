@@ -31,7 +31,7 @@ selection, clipboard, downloads, notifications and in-app updates.
 | | |
 | --- | --- |
 | Package | `ai.opencode.android` |
-| Version | `2.4.0` (`versionCode 9`) |
+| Version | `2.5.0` (`versionCode 10`) |
 | Min / target SDK | 26 / 36 |
 | ABIs | `arm64-v8a`, `x86_64` |
 | Label | **OpenCode** |
@@ -43,9 +43,9 @@ Grab the latest APK from
 
 | Artifact | Use |
 | --- | --- |
-| `OpenCode-2.4.0-universal.apk` | Any device; used by the in-app updater |
-| `OpenCode-2.4.0-arm64-v8a.apk` | Phones/tablets, smallest download |
-| `OpenCode-2.4.0-x86_64.apk` | Emulators and x86 tablets |
+| `OpenCode-2.5.0-universal.apk` | Any device; fallback asset for the in-app updater |
+| `OpenCode-2.5.0-arm64-v8a.apk` | Phones/tablets, smallest download; preferred by the updater on arm64 |
+| `OpenCode-2.5.0-x86_64.apk` | Emulators and x86 tablets; preferred by the updater on x86_64 |
 
 Verify downloads against `SHA256SUMS.txt` attached to the same release:
 
@@ -59,7 +59,8 @@ OpenCode the first time.
 
 **Requirements:** Android 8.0+ (API 26), a WebView based on Chromium 109 or
 newer, and roughly 1 GB free storage during first start. ARM64 is recommended
-for real devices.
+for real devices. All bundled native libraries are 16 KB-page-compliant; see
+the known limitations for the upstream Bun/JSC x86_64 16 KB engine limit.
 
 ## Screenshots
 
@@ -89,8 +90,8 @@ More: [developer links](docs/screenshots/about-developer.png),
   (109) thanks to a wasm-refusal fallback and the OpenCode TextMate palette.
 - **Clipboard** — long-press opens the selection/clipboard pill; copy and
   paste work with the system clipboard.
-- **Git** — a static Git 2.56.0 is bundled and wired into the engine, so
-  Changes, diffs, commits and worktrees work on-device.
+- **Git** — a bionic Git 2.56.0 is bundled and wired into the engine, so
+  Changes, diffs, commits, HTTPS clones and worktrees work on-device.
 - **Notifications** — one ongoing control panel shows engine status and the
   live terminal count, with working **Exit** and **Acquire/Release wake lock**
   actions available from the shade.
@@ -111,9 +112,20 @@ More: [developer links](docs/screenshots/about-developer.png),
   upstream helper has no bionic build).
 - File watching uses `node:fs`; fff syntax search is absent and the UI reports
   it.
-- Runtime verification in this release was done on an Android 13 (API 33)
-  x86_64 emulator. The build compiles for API 26–36, but API 26–28, 34, 35 and
-  36 and physical ARM64 devices are not claimed as device-tested here.
+- **16 KB pages (Android 15+):** every bundled ELF is 16 KB-page compliant
+  (companions and `libopencodepty.so` rebuilt/linked for 16 KB with full
+  RELRO). Upstream Bun 1.4.4 / JavaScriptCore aborts on 16 KB-page **x86_64**
+  kernels (`CeilingOnPageSize` is 4 KB there); the x86_64 engine therefore
+  cannot start on that configuration and the app fails after three attempts
+  with an explicit error + Retry. arm64 (JSC allows 64 KB pages) is expected
+  to work on 16 KB devices but is not device-verified in this release. 4 KB
+  devices are unaffected.
+- Runtime verification for 2.5.0 was done on Android 15 (API 35) x86_64
+  emulators: at 4 KB pages (engine, UI, terminal, Git HTTPS, ripgrep,
+  notifications) and 16 KB pages (bionic companions, engine failure state);
+  the wider UI, preview and updater flows were last verified on Android 13
+  (API 33). The build compiles for API 26–36, but API 26–28, 34 and 36 and
+  physical ARM64 devices are not claimed as device-tested here.
 - Provider streaming needs real credentials; no provider key is shipped.
 
 ## Build from source
