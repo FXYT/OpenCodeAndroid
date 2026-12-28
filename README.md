@@ -144,8 +144,11 @@ artifact per ABI); `script/build-engine.ts` compiles it from the source in
 this repository. The `librg.so`, `libgit.so` and `libgitremote.so` companions
 are committed for both ABIs so the build is self-contained, and are pinned in
 [`packages/android/companions.sha256`](packages/android/companions.sha256);
-`script/build-rg-android.ts` and `script/build-git-android.ts` can regenerate
-and re-verify them. The same chain runs in
+they are 16 KB-page-compliant bionic ELFs built by
+`packages/android/script/build-companions-16k.sh`
+(`.github/workflows/android-companions.yml`), which re-verifies every pinned
+source and ELF. The same chain plus 16 KB ELF checks, zlib-9 APK trimming and
+per-ABI splits runs in
 [`.github/workflows/android-release.yml`](.github/workflows/android-release.yml).
 See [`SOURCE-NOTES.md`](SOURCE-NOTES.md) for the source-snapshot contents.
 

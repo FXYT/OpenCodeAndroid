@@ -142,24 +142,42 @@ class PtyBroker {
             )
             return
         }
-        when (val op = message.optString("op")) {
-            "spawn" -> spawn(message)
-            "resize" -> resize(message)
-            "kill" -> kill(message)
-            else -> dispatch(JSONObject().put("op", "error").put("message", "unknown pty broker op: $op"))
+        try {
+            when (val op = message.optString("op")) {
+                "spawn" -> spawn(message)
+                "resize" -> resize(message)
+                "kill" -> kill(message)
+                else -> dispatch(JSONObject().put("op", "error").put("message", "unknown pty broker op: $op"))
+            }
+        } catch (caught: Exception) {
+            // Malformed fields must not tear down the HTTP handler silently;
+            // report an error frame and keep the broker serving.
+            val error = JSONObject().put("op", "error")
+                .put("message", "invalid pty broker request: ${caught.message ?: caught.javaClass.simpleName}")
+            if (message.has("id")) runCatching { error.put("id", message.get("id")) }
+            dispatch(error)
         }
     }
 
     private fun spawn(message: JSONObject) {
         val id = message.getLong("id")
+        // A reused id would overwrite the live Terminal entry and leak its
+        // child/pty handle forever. Reject before spawning anything.
+        if (terminals.containsKey(id)) {
+            dispatch(JSONObject().put("op", "error").put("id", id).put("message", "pty id already exists"))
+            return
+        }
         val file = message.getString("file")
         val args = message.optJSONArray("args")?.let { array ->
             Array(array.length()) { index -> array.getString(index) }
         } ?: emptyArray()
-        val cwd = if (message.has("cwd")) message.getString("cwd") else null
+        val cwd = if (message.has("cwd") && !message.isNull("cwd")) message.getString("cwd") else null
         val env = message.optJSONObject("env")?.let { json ->
             val names = json.names() ?: return@let emptyArray<String>()
-            Array(names.length()) { index -> "${names.getString(index)}=${json.getString(names.getString(index))}" }
+            Array(names.length()) { index ->
+                val name = names.getString(index)
+                "$name=${json.getString(name)}"
+            }
         }
         val cols = message.optInt("cols", 80)
         val rows = message.optInt("rows", 24)
@@ -170,8 +188,22 @@ class PtyBroker {
             return
         }
         val terminal = Terminal(id, handle)
-        terminals[id] = terminal
+        // Two concurrent /cmd requests can race past the containsKey check;
+        // putIfAbsent keeps the first terminal and releases the loser.
+        if (terminals.putIfAbsent(id, terminal) != null) {
+            runCatching { OpenCodePtyNative.close(handle) }
+            dispatch(JSONObject().put("op", "error").put("id", id).put("message", "pty id already exists"))
+            return
+        }
         notifySessionsChanged()
+        // Announce the terminal before its reader/reaper can emit an exit
+        // frame, so event consumers never see exit for an unknown id.
+        dispatch(
+            JSONObject()
+                .put("op", "spawned")
+                .put("id", id)
+                .put("pid", OpenCodePtyNative.pid(handle)),
+        )
         val reader = Thread { readLoop(terminal) }
         reader.name = "pty-broker-read-$id"
         reader.isDaemon = true
@@ -180,12 +212,6 @@ class PtyBroker {
         reaper.name = "pty-broker-exit-$id"
         reaper.isDaemon = true
         reaper.start()
-        dispatch(
-            JSONObject()
-                .put("op", "spawned")
-                .put("id", id)
-                .put("pid", OpenCodePtyNative.pid(handle)),
-        )
     }
 
     private fun resize(message: JSONObject) {
@@ -253,6 +279,10 @@ class PtyBroker {
     private fun httpLoop(client: Socket) {
         try {
             client.tcpNoDelay = true
+            // Bound how long an idle or half-written request can pin a handler
+            // thread. The long-lived event/data responses never read again, so
+            // this only reaps clients that stop mid-request.
+            client.soTimeout = REQUEST_TIMEOUT_MS
             val reader = BufferedInputStream(client.getInputStream(), READ_BUFFER * 2)
             while (serve(client, reader)) { /* keep-alive is not requested upstream */ }
         } catch (_: Exception) {
@@ -376,12 +406,13 @@ class PtyBroker {
         out.flush()
         var cursor = from
         try {
-            while (true) {
+            while (!terminated.get()) {
                 val frames: List<Pair<Int, String>>
                 synchronized(frameMonitor) {
                     frames = frameHistory.filter { it.first > cursor }
-                    if (frames.isEmpty()) frameMonitor.wait(1000)
+                    if (frames.isEmpty() && !terminated.get()) frameMonitor.wait(1000)
                 }
+                if (terminated.get()) break
                 for ((seq, frame) in frames) {
                     chunkFrame(out, frame)
                     cursor = seq
@@ -390,6 +421,8 @@ class PtyBroker {
         } catch (_: Exception) {
             // Consumer gone (engine death, reader cancel): events threads are
             // history-based, so a reconnect reattaches mid-stream.
+        } finally {
+            try { endChunked(out) } catch (_: Exception) {}
         }
         Log.i(TAG, "engine events stream from=$from closed")
     }
@@ -528,5 +561,10 @@ class PtyBroker {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
         return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    companion object {
+        /** Slow-request timeout: request headers/body must arrive within this. */
+        private const val REQUEST_TIMEOUT_MS = 15_000
     }
 }

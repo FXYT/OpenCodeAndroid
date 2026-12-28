@@ -161,6 +161,10 @@ class MainActivity : Activity() {
     private var lastRendererRecovery = 0L
     /** Root-mount retry budget for a page whose module scripts reset during engine warm-up. */
     private var bootRetries = 0
+    /** True while `webview` shows the engine's loaded page (not splash/error). */
+    private var pageReady = false
+    /** Notification tap title waiting for the next loaded page (cold start). */
+    private var pendingNotificationTitle: String? = null
     /** True while the all-files/legacy storage grant screen is in front. */
     private var awaitingWorkspaceAccess = false
 
@@ -174,6 +178,12 @@ class MainActivity : Activity() {
         super.onCreate(state)
         startupStartedAt = SystemClock.uptimeMillis()
         instance = this
+        intent?.getStringExtra(EXTRA_NOTIFICATION_TITLE)?.let { title ->
+            // Consume once: a configuration-change recreation keeps the same
+            // Intent and must not replay a tap the user already handled.
+            intent.removeExtra(EXTRA_NOTIFICATION_TITLE)
+            pendingNotificationTitle = title
+        }
         container = FrameLayout(this)
         setContentView(container)
         // Official startup experience (desktop LoadingSplash stable variant):
@@ -326,6 +336,7 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         dispatchNotificationClick(intent)
     }
 
@@ -456,6 +467,14 @@ class MainActivity : Activity() {
             // No engine lifetime published (booting, dead, or restarting
             // under the supervisor's backoff): keep the splash surface up.
             showSplash()
+            if (EngineService.State.engineFailed) {
+                // Explicit supervisor failure (crash budget exhausted or
+                // spawn failed): genuine failure, offer Retry immediately
+                // instead of waiting out the first-boot deadline.
+                if (!failedShown) showStartupFailed()
+                handler.postDelayed(this, 1000)
+                return
+            }
             if (loadedOnce) {
                 // A mid-session restart cycle is not a failed boot: restart
                 // the deadline clock so FAILED only ever surfaces on first
@@ -472,6 +491,7 @@ class MainActivity : Activity() {
     private fun navigateToEngine(url: String, password: String) {
         lastLoaded = url to password
         loadedOnce = true
+        pageReady = false
         bootRetries = 0
         failedShown = false
         Log.i(TAG, "engine ready in ${SystemClock.uptimeMillis() - startupStartedAt} ms; loading UI")
@@ -604,6 +624,7 @@ class MainActivity : Activity() {
             if (!foreground || !::webview.isInitialized) return@post
             Log.w(TAG, "main-frame load failed ($reason); re-entering startup gate")
             lastLoaded = null
+            pageReady = false
             healthReadyFor = null
             healthGeneration += 1
             startupStartedAt = SystemClock.uptimeMillis()
@@ -636,6 +657,7 @@ class MainActivity : Activity() {
     private fun rebuildWebview() {
         if (!rendererDead || isFinishing || isDestroyed) return
         rendererDead = false
+        pageReady = false
         val current = currentPageUrl
         val password = EngineService.State.password
         container.removeView(webview)
@@ -820,11 +842,13 @@ class MainActivity : Activity() {
             Log.i(TAG, "page finished: ${redactAuthToken(url)}")
             if (Uri.parse(url)?.host == LOOPBACK_HOST) {
                 currentPageUrl = url
+                pageReady = view === webview
                 // The page's updater starts with no state and its settings
                 // control stays disabled until one arrives; replay ours so a
                 // fresh load can always check, and a running install survives
                 // a reload. A later state event still wins.
                 dispatchUpdate(updateManager.initialState())
+                flushPendingNotificationClick()
             }
             retireServiceWorker(view, url)
             installDownloadNameRecorder(view, url)
@@ -1037,7 +1061,18 @@ class MainActivity : Activity() {
 
     private fun dispatchNotificationClick(intent: Intent) {
         val title = intent.getStringExtra(EXTRA_NOTIFICATION_TITLE) ?: return
-        if (!webview.isAttachedToWindow) return
+        // Consume the extra so a configuration change or activity recreation
+        // does not replay an old tap on top of the user's current route.
+        intent.removeExtra(EXTRA_NOTIFICATION_TITLE)
+        pendingNotificationTitle = title
+        flushPendingNotificationClick()
+    }
+
+    /** Delivers a queued notification tap once the engine page can receive it. */
+    private fun flushPendingNotificationClick() {
+        val title = pendingNotificationTitle ?: return
+        if (!pageReady || !::webview.isInitialized || !webview.isAttachedToWindow) return
+        pendingNotificationTitle = null
         webview.evaluateJavascript(
             "window.dispatchEvent(new CustomEvent('opencode-android-notification-click', { detail: ${org.json.JSONObject.quote(title)} }))",
             null,

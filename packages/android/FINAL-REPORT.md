@@ -920,3 +920,135 @@ PackageInstaller confirmed (`e2e240-01/02.png`). Result: `versionCode=9`,
 byte-identical to the published universal asset. Splash on the published
 build is mark-only (`splash240-01.png`, no status text); About shows
 v2.4.0. Row #1 in the register above is therefore fully verified.
+
+## 19. 2.5.0 cycle record (2026-12-28) - 16 KB page sizes + runtime hardening
+
+Release 2.5.0 (`versionCode 10`) targets Android 15+ 16 KB page-size
+compliance and the runtime issues found in the 2.4.0 forensic pass. Every
+claim below names what was measured on the emulators and what remains
+unverified.
+
+### 19.1 Master register (2.5.0)
+
+| # | Requirement | Root cause (where broken) | Fix | Evidence | Status |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 16 KB ELF compliance for all bundled libraries (arm64-v8a + x86_64) | 2.4.0 companions were zig/musl static ELFs: PT_LOAD p_align 0x1000 and/or RELRO end not 16 KB aligned; `libopencodepty.so` built with NDK CMake default 4 KB page size | Companions rebuilt from pinned sources against NDK r27 bionic (API 26) with `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro -Wl,-z,now` (`script/build-companions-16k.sh`, `android-companions.yml`); opencodepty CMake link flags added; CI `script/check-elf-16k.py` now gates jniLibs, built engines and every ELF extracted from the release APK | Checker PASS on all 10 APK ELFs (table 19.2); companions verified on 16 KB x86_64 emulator | Fixed + verified (x86_64 on-device; arm64 ELF verified only) |
+| 2 | Engine runtime on 16 KB x86_64 | Upstream Bun 1.4.4 / JSC: `WTF::pageSize` RELEASE_ASSERT against `CeilingOnPageSize` (4 KB on x86_64 Linux/Android); Bun builds WebKit with `["USE_64KB_PAGE_BLOCK", 0]` and its Android build needs a cross-built Android ICU. npm `@oven/bun-linux-x64-android` 1.5.0 and canary 1.5.1 still abort | None possible in-scope (rebuilding Bun/WebKit out of scope; no binary patching / assertion bypass). App now caps pre-ready startup exits at 3, sets explicit `PHASE_FAILED`, stops the restart loop immediately, and drops the foreground notification when failed in front | 16 KB emulator logcat: 3 spawns, exit code 134 each (`Bun v1.4.4 (38afee6c8) Android x64`), `engine restart budget exhausted; giving up`, Bun report URL in log, failed-engine notification demoted when in front | **Blocked upstream on x86_64 16 KB**; failure state logcat-verified (error+Retry UI screenshot not captured on 16 KB, see 19.3); arm64 16 KB expected (JSC 64 KB ceiling on Linux arm64) but **not device-verified** |
+| 3 | No "Starting the local engine..." text / no infinite loading | 2.4.0 already mark-only splash; remaining gap was crashes before first bind waiting out the full startup deadline | Failed phase is surfaced immediately (`EngineService.State.engineFailed`); startup budget capped at 3 pre-ready exits | Source; 16 KB logcat (3 attempts then `PHASE_FAILED`); splash mark-only on 16 KB screenshots (`shot16k-4.png`) | Fixed; failure state logcat-verified; clean error+Retry screenshot on a failed engine not captured (see 19.3) |
+| 4 | Git HTTPS/local reliability in app sandbox | 2.4.0 companions were musl static; musl mallocng crashes on 16 KB; first HTTPS DNS after boot flaked; `git-template` path pointed at CI build dir; helper symlinks missing for local transport | Bionic companions use Android's resolver (resolv.conf shim deleted); empty `GIT_TEMPLATE_DIR`; symlinks for `git-upload-pack`, `git-receive-pack`, `git-upload-archive`; bionic `libcurl`+`mbedTLS`+`zlib` inside the ELF (NEEDED only `libc.so`, `libdl.so`) | 4 KB app terminal: init/add/commit/status/diff + `clone https://github.com/octocat/Hello-World.git` rc=0, README present; 16 KB emulator: same plus `ls-remote HEAD` = `7fd1a60b...` | Fixed + verified (both emulators) |
+| 5 | ripgrep availability | Official 15.2.0 musl assets fail 16 KB RELRO/alignment; `build-rg-android.ts` retired | `librg.so` built from pinned ripgrep 15.2.0 source with `--features pcre2` for bionic; `check-elf-16k.py` gate | 16 KB & 4 KB emulator: `ripgrep 15.2.0 (rev 76b39011ce)`, `--pcre2` lookahead `(foo(?=\d+))` = `foo`, backref `(abc)\1` = `abcabc`, `foo\d+` = `foo123`, `-n` all rc=0 | Fixed + verified (both emulators) |
+| 6 | Engine/teardown hardening | `onTaskRemoved`/`onDestroy` both ran teardown on main thread (waiting up to 5 s); `killEngine` did not wait for in-flight spawn (orphan risk); Exit action marked teardown inconsistently; `startForegroundService` restriction could throw uncaught | One-shot `teardownAsync` off main thread; `killEngine` takes `spawnLock` and waits 1.5 s + 1 s force; `shutdownFromNotification` shares the one-shot guard; `startForegroundService` wrapped; non-action `onStartCommand` promotes immediately then applies policy; failed engine demoted when in front | Source review; process checks after terminal + notification policy (engine pid 4477 under app 4094 on 4 KB; notify promoted with `terminals=1`) | Fixed; regression-tested on 4 KB emulator (no double teardown / no orphan observed) |
+| 7 | PTY broker robustness | Malformed JSON fields threw out of the HTTP handler; duplicate ids overwrote live `Terminal` entries (leaking child/fd); `spawned` raced reader/reaper exit frames; null `cwd` treated as string; idle sockets held threads; events stream could loop forever after terminate | try/catch -> error frame with id; containsKey + `putIfAbsent` race-safe reject/close; null-safe cwd; `spawned` before reader/reaper start; `soTimeout=15000`; events loop ends on `terminated` and flushes chunked end | Source review; terminal spawn + Ctrl+C + exit on 4 KB emulator (new broker active) | Fixed; core path regression-tested |
+| 8 | Notification tap replay / cold-start drop | Cold-start extra was read before page ready and never replayed; `onNewIntent` did not call `setIntent`; extra was not consumed | Queue title in `pendingNotificationTitle`, deliver on `onPageFinished` when page is the engine page, consume once, `setIntent(intent)` in `onNewIntent` | Source review | Fixed (code-verified; no device tap test this cycle) |
+| 9 | Updater cache growth + download size | Cache APKs never deleted after install/check; updater always picked universal APK | Delete cached `opencode-*.apk` on check/download/exit; keep only target during download; delete after commit; `pickApkAsset` prefers first `Build.SUPPORTED_ABIS` match `-<abi>.apk`, then universal, then sole APK; clearer error text | Source review; to be exercised live by the 2.4.0 -> 2.5.0 update E2E after publish (19.4) | Fixed; live E2E pending publish |
+| 10 | APK size | Deflated entries used Gradle default zlib level; 2.4.0 x86_64 89,446,384 B | `trim-apk.py` recompresses all deflated entries at zlib level 9, keeps STORED entries (resources.arsc), per-ABI splits from the same recompressed universal; zipalign + apksigner unchanged | Local 2.4.0 x86_64 experiment: 89,446,384 -> 89,142,863 B (-303,521 B, 22 s); 2.5.0 measured sizes in 19.4 | Fixed; sizes recorded in 19.4 |
+| 11 | 16 KB build reproducibility | Companion build needed pthread shim, /dev/urandom CSPRNG, no `-lpthread` on bionic | `bionic-compat.h` + `CSPRNG_METHOD=/dev/urandom` + `PTHREAD_LIBS=`; pinned sources verified in script and staging; `android-companions.yml` run 51807835086 produced all six ELFs | CI run 51807835086 success; `companions.sha256` matches jniLibs (verified with Python) | Completed (CI-built) |
+| 12 | Physical ARM64 / 16 KB arm64 / API 26-28, 34-36 | No hardware / arm64 runtime | - | `adb devices` (x86_64 emulators only) | **Blocked (no hardware)** |
+
+### 19.2 Bundled ELF facts (2.5.0, `jniLibs` in tree)
+
+All ten APK ELFs pass `script/check-elf-16k.py` (per-ABI: 5 libraries;
+`libopencodepty.so` is produced by CMake during the Gradle build and was
+checked from the built APK as well).
+
+| File | Bytes | SHA-256 | Checker |
+| --- | --- | --- | --- |
+| `arm64-v8a/libopencode.so` | 179,970,424 | `a7e580f461d0f0398d249db1e9be4e039dc9a77f123790df4dd0f1bd61cfd6e4` | PASS load-aligns `[0x4000,0x10000]` relro=absent |
+| `arm64-v8a/libgit.so` | 4,003,584 | `90eae20230d3c90025f43212513e75b9b73bd179c7b2e31ac3b10ad5db414575` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `arm64-v8a/libgitremote.so` | 3,991,360 | `20e2302e79f37e80664c9ba70f4444e90f649b92ea0e9eae8c8f35d8c2dbafe3` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `arm64-v8a/librg.so` | 4,232,808 | `a736285d66adf5b7c733def0e47d4ed543e053460442f8f03a8b12e668a2022d` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `arm64-v8a/libopencodepty.so` | 14,088 (debug APK) | built in Gradle | PASS `[0x4000 x3]` relro=end-16k-aligned |
+| `x86_64/libopencode.so` | 185,436,784 | `25e303c3a4ed14fbe1b1f8ef605010ec5725f12e3eb1398adb702b1ba4e4e450` | PASS relro=absent |
+| `x86_64/libgit.so` | 4,288,944 | `e4f0e91ed1a7a46242c3f5c7548d3e49e3fbef750428521370feb0f144393fb2` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `x86_64/libgitremote.so` | 4,132,472 | `d5c9208b5b8062b122895c81afeed62531ea8e34ded3393855139d366ff8e303` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `x86_64/librg.so` | 4,927,856 | `c2ce4f2d5b9838fc34bc5ce08be03dcb9870b4fa88e969d9adf745e6a49a8c41` | PASS `[0x4000 x4]` relro=end-16k-aligned |
+| `x86_64/libopencodepty.so` | 13,704 (debug APK) | built in Gradle | PASS `[0x4000 x3]` relro=end-16k-aligned |
+
+All six companion ELFs declare `BIND_NOW`, `FLAGS_1 NOW PIE`, and NEEDED only
+`libdl.so` and `libc.so` (bionic, API 26). `companions.sha256` matches the
+files in tree.
+
+### 19.3 Device evidence
+
+**16 KB emulator (`test35_16k`, x86_64, `getconf PAGE_SIZE` = 16384):**
+
+- Companions unpacked to `/data/local/tmp` and run there: `librg.so --version`
+  -> `ripgrep 15.2.0 (rev 76b39011ce)`, `+pcre2`, PCRE2 10.45 JIT; lookahead,
+  `foo\d+`, `bar[0-9]+`, `-n` all rc=0; `libgit.so --version` -> `git version
+  2.56.0`; init/add/commit/status/diff/log/rev-parse rc=0; local clone rc=0
+  once the three `git-*pack`/`archive` symlinks exist; `git clone -q --depth 1
+  https://github.com/octocat/Hello-World.git` rc=0 with README present and
+  `ls-remote HEAD` -> `7fd1a60b...` once `GIT_TEMPLATE_DIR` is set; the very
+  first HTTPS request after boot failed DNS transiently ("Could not resolve
+  host"), subsequent requests succeeded.
+- App installed from the 2.5.0 debug build: splash -> engine spawn (`Bun
+  v1.4.4 (38afee6c8) Android x64`, `jsc`) -> exit code 134; logs show
+  `WTF::pageSize` assertion and Bun crash report URL; with the new cap the
+  supervisor stops after 3 attempts (logcat 21:34:09-21:35:16: three
+  `engine spawned`/`engine exited code=134` pairs, then `engine restart budget
+  exhausted; giving up`). Test environment note: this emulator's
+  `system_server` restarted several times under memory pressure while 16 KB,
+  so a clean failure-screen screenshot could not be captured there; `shot16k-4.png`
+  shows the app at the mark-only splash, and `shot16k-3.png` shows the launcher
+  after the system restart. The error+Retry UI rendering on a failed engine
+  therefore has no device screenshot this cycle; the failure state itself
+  (3-attempt cap, `PHASE_FAILED`, notification demotion) is logcat-verified
+  above and the pre-ready kill path was not re-run on the 4 KB emulator
+  because the host lost WHPX acceleration before that test (`HvHost` stopped,
+  no elevation available to restart it).
+- Bun/WebKit root-cause sources saved as `WTF-PageBlock.h` and `bun-webkit.ts`
+  (upstream `oven-sh/WebKit` `PageBlock.h` lines 35-63: `CeilingOnPageSize` is
+  4 KB on x86_64, 64 KB on Linux ARM64, overridable with
+  `USE(64KB_PAGE_BLOCK)`; Bun's `scripts/build/deps/webkit.ts` sets
+  `["USE_64KB_PAGE_BLOCK", 0]`; Bun Android build requires
+  `BUN_ANDROID_ICU_ROOT`).
+
+**4 KB emulator (`test35`, x86_64, Android 15 / API 35), 2.5.0 debug build:**
+
+- Clean install/boot: Home UI loads (`shot4k-4.png`), engine `server listening
+  on http://127.0.0.1:4096`, app pid 4094 and engine child pid 4477 stable.
+- Terminal opened through the command palette ("Toggle terminal", available
+  after a routed session exists); prompt `~/workspace $`.
+- Scripted terminal battery (`~/t25.sh`, `~/t25b.sh`, `~/t25c.sh` pushed to
+  app external files dir): pwd/home/path/id printed; redirects/pipes/loops/env
+  work; `(exit 7)` -> `exit7=7`; `sleep 30 &` -> bg pid; Ctrl+C interrupts
+  `sleep 30` (`^C`, prompt returns); `git init/add/commit/status/diff` rc=0
+  (`4cd631e first`, `M a.txt`, `1 file changed`); `git clone -q --depth 1
+  https://github.com/octocat/Hello-World.git` rc=0 with README present; `git
+  config --system --list` -> `user.name=OpenCode`, `user.email=opencode@localhost`,
+  `safe.directory=*`; `bin/` has 8 symlinks (git, git-upload-archive,
+  git-upload-pack, git-receive-pack, git-remote-{http,https,ftp,ftps});
+  `templates/` exists and `git init` emits no template warning.
+- `librg.so` invoked from `nativeLibraryDir` inside the app sandbox:
+  `--version` = ripgrep 15.2.0; `--pcre2 -o 'foo(?=\d+)'` = `foo`; `--pcre2 -o
+  '(abc)\1'` = `abcabc`; `foo\d+` = `foo123`; all rc=0. (`rg` is intentionally
+  not on the terminal PATH; the engine resolves `librg.so` next to its own
+  executable; the test resolved the native dir from the `git` symlink target.)
+- Notification panel promoted with `Engine running · 1 active terminal` while
+  the terminal session existed; demoted when no terminals/busy work.
+- Failure path: not exercised on this emulator this cycle (see the note under
+  19.3 above).
+
+### 19.4 Security / performance / size notes
+
+- Security: bionic companions are built only from pinned sources verified by
+  SHA-256 in `build-companions-16k.sh`; RELRO (`-z relro -z now`) stays
+  enabled on every companion (no weakening to gain 16 KB compliance);
+  `check-elf-16k.py` runs in CI on jniLibs, built engines and every ELF
+  extracted from the unsigned release APK; release signing certificate is
+  checked per APK; no new permissions or WebView changes. Residual risks
+  unchanged from §18.1 (engine-owned API keys in app-private storage, debug
+  signing identity for update continuity, best-effort RE resistance).
+- Performance: startup unchanged (engine startup dominates; measured ~20-49 s
+  on the 4 KB emulator under test load); companions start with 0 additional
+  shared libraries beyond bionic libc/libdl; zlib-9 recompression adds a
+  one-time ~20 s in CI per APK.
+- Size: companion sizes are listed in 19.2 (x86_64: librg 5,408,904 ->
+  4,927,856 B in 2.4.0 -> 2.5.0; git grew from 4,083,008 -> 4,288,944 B and
+  gitremote 3,981,064 -> 4,132,472 B because bionic static archives replace
+  zig/musl). Published 2.5.0 APK sizes and SHA-256 are recorded in 19.5.
+
+### 19.5 Published-artifact verification (addendum, filled after CI publish)
+
+Pending: CI run, release asset hashes, live 2.4.0 -> 2.5.0 update E2E and
+failure-UI verification on 4 KB are appended here once completed.

@@ -25,6 +25,7 @@
     <string name="engine_status_starting">Starting engine</string>
     <string name="engine_status_running">Engine running</string>
     <string name="engine_status_restarting">Engine restarting</string>
+    <string name="engine_status_failed">Engine stopped — retry in OpenCode</string>
     <string name="engine_status_stopping">Stopping engine</string>
     <string name="engine_no_terminals">No active terminals</string>
     <plurals name="engine_terminals_count">

@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -30,8 +29,8 @@ import org.json.JSONObject
 
 /**
  * Runs the bundled OpenCode engine (`libopencode.so`, a bionic ELF produced by
- * `bun build --compile --target=bun-linux-aarch64-android`) as a child of this
- * app process, hosting the original web UI on a loopback port.
+ * `bun build --compile` for the matching `bun-linux-*-android` runtime) as a
+ * child of this app process, hosting the original web UI on a loopback port.
  *
  * Android 10+ only ever executes executables shipped inside the app's
  * `nativeLibraryDir`, which is why the engine ships under a JNI library name:
@@ -48,6 +47,8 @@ class EngineService : Service() {
         @Volatile var onEngineDead: (() -> Unit)? = null
         /** True while MainActivity is in front of the user (onStart..onStop). */
         @Volatile var activityVisible = false
+        /** True once the supervisor exhausted its restart budget or failed to spawn. */
+        @Volatile var engineFailed = false
         /** Fired (on the activity thread) whenever visibility flips. */
         @Volatile var onVisibilityChanged: (() -> Unit)? = null
         val lock = ReentrantLock()
@@ -68,10 +69,13 @@ class EngineService : Service() {
     private lateinit var gitbin: File
     private lateinit var gitconfig: File
     private lateinit var cacert: File
+    private lateinit var templates: File
     private lateinit var handlerThread: HandlerThread
     private lateinit var handler: Handler
     private lateinit var broker: PtyBroker
     private val stopped = AtomicBoolean(false)
+    /** Guards one-shot teardown so onTaskRemoved and onDestroy never run it twice. */
+    private val teardownStarted = AtomicBoolean(false)
     /** Guards engine spawning: one engine at a time, ever. */
     private val spawnLock = ReentrantLock()
     private val engine = AtomicReference<Process?>(null)
@@ -79,6 +83,9 @@ class EngineService : Service() {
     // so the user-driven retry reset is visible across both.
     @Volatile
     private var restarts = 0
+    /** Consecutive exits before the engine ever published its listening URL. */
+    @Volatile
+    private var startupFailures = 0
     /** Notification status word: starting | running | restarting | stopping. */
     @Volatile
     private var enginePhase = PHASE_STARTING
@@ -94,6 +101,7 @@ class EngineService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        setPhase(PHASE_STARTING)
         // A started background service is stopped when Android considers the
         // app idle, which killed live terminals as soon as the user opened
         // system settings. The engine is the app's active work, so it runs in
@@ -151,10 +159,20 @@ export PS1
         // down, a foreground return is a user-driven retry: the supervisor's
         // crash budget must not leave the app permanently engine-less until
         // the service itself is recreated.
-        if (!stopped.get() && engine.get() == null) {
+        val needsSpawn = !stopped.get() && engine.get() == null
+        if (needsSpawn) {
             restarts = 0
-            handler.post { spawnEngine() }
+            startupFailures = 0
+            setPhase(PHASE_STARTING)
         }
+        // EngineService.start() uses startForegroundService(), so every
+        // non-action command must call startForeground() within five seconds
+        // or Android kills the app with ForegroundServiceDidNotStartInTime.
+        // Promote now, then let the foreground policy demote again if the
+        // engine is already running in front with no active work.
+        promoteToForeground()
+        syncForegroundState()
+        if (needsSpawn) handler.post { spawnEngine() }
         // NOT_STICKY: a restarted dead engine with no attached UI is a worse
         // outcome than losing the process; a fresh app launch respawns it.
         return START_NOT_STICKY
@@ -163,26 +181,49 @@ export PS1
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swipe-away closes OpenCode the way a terminal exiting the CLI does:
         // tear the engine down cleanly instead of leaving an orphaned child
-        // behind a dead task.
+        // behind a dead task. killEngine waits for the child, so it must never
+        // run on the main thread (ANR risk); the service stops itself only
+        // after teardown completes.
         Log.i(TAG, "task removed; stopping engine")
         stopped.set(true)
+        State.set(null, null)
         handler.removeCallbacksAndMessages(null)
-        broker.stop()
-        killEngine()
-        releaseWakeLock()
-        stopSelf()
         super.onTaskRemoved(rootIntent)
+        teardownAsync(stopService = true)
     }
 
     override fun onDestroy() {
         stopped.set(true)
         State.onVisibilityChanged = null
+        State.set(null, null)
         handler.removeCallbacksAndMessages(null)
-        broker.stop()
-        killEngine()
-        releaseWakeLock()
+        if (::handlerThread.isInitialized) handlerThread.quitSafely()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        synchronized(foregroundLock) { foregroundActive = false }
+        teardownAsync(stopService = false)
+        releaseWakeLock()
         super.onDestroy()
+    }
+
+    /**
+     * Runs the blocking part of shutdown (broker stop, engine SIGTERM/wait,
+     * wake-lock release) off the main thread exactly once. When triggered by
+     * onTaskRemoved the service stays alive until the work finishes, then
+     * stopSelf() brings the normal onDestroy path through here as a no-op.
+     */
+    private fun teardownAsync(stopService: Boolean) {
+        if (!teardownStarted.compareAndSet(false, true)) {
+            if (stopService) stopSelf()
+            return
+        }
+        val worker = Thread({
+            if (::broker.isInitialized) runCatching { broker.stop() }
+            killEngine()
+            releaseWakeLock()
+            if (stopService) stopSelf()
+        }, "opencode-engine-teardown")
+        worker.isDaemon = true
+        worker.start()
     }
 
     /**
@@ -204,9 +245,19 @@ export PS1
                 setShowBadge(false)
             },
         )
+        promoteToForeground()
+    }
+
+    /** Calls startForeground() with the current panel; safe to repeat. */
+    private fun promoteToForeground() {
+        if (stopped.get()) return
         synchronized(foregroundLock) {
-            startForeground(FGS_NOTIFICATION_ID, buildNotification())
-            foregroundActive = true
+            runCatching {
+                startForeground(FGS_NOTIFICATION_ID, buildNotification())
+                foregroundActive = true
+            }.onFailure { error ->
+                Log.w(TAG, "could not promote to foreground", error)
+            }
         }
     }
 
@@ -225,11 +276,13 @@ export PS1
     private fun syncForegroundState() {
         if (stopped.get()) return
         val terminals = if (::broker.isInitialized) broker.sessionCount() else 0
+        // A genuinely failed engine has no work to keep alive: while the app
+        // is in front (and nothing is running) it must not hold a foreground
+        // notification. The failed surface in MainActivity offers Retry.
         val required = terminals > 0 ||
             sessionsActive ||
-            !State.activityVisible ||
-            enginePhase != PHASE_RUNNING ||
-            wakeLock?.isHeld == true
+            wakeLock?.isHeld == true ||
+            (enginePhase != PHASE_FAILED && (!State.activityVisible || enginePhase != PHASE_RUNNING))
         synchronized(foregroundLock) {
             if (required) {
                 if (foregroundActive) {
@@ -334,6 +387,7 @@ export PS1
             stopped.get() -> getString(R.string.engine_status_stopping)
             enginePhase == PHASE_RUNNING -> getString(R.string.engine_status_running)
             enginePhase == PHASE_RESTARTING -> getString(R.string.engine_status_restarting)
+            enginePhase == PHASE_FAILED -> getString(R.string.engine_status_failed)
             else -> getString(R.string.engine_status_starting)
         }
         val sessions = if (::broker.isInitialized) broker.sessionCount() else 0
@@ -406,7 +460,9 @@ export PS1
     private fun shutdownFromNotification() {
         if (stopped.get()) return
         stopped.set(true)
-        enginePhase = PHASE_STOPPING
+        teardownStarted.set(true)
+        setPhase(PHASE_STOPPING)
+        State.set(null, null)
         Log.i(TAG, "exit requested from notification; stopping engine")
         handler.post {
             broker.stop()
@@ -464,34 +520,17 @@ export PS1
         // four remote-scheme names share one helper binary because
         // git-remote-http dispatches on the remote URL, not on argv[0].
         gitbin = File(getFilesDir(), "bin").apply { mkdirs() }
+        // Git's compiled-in template path is the CI build directory; an empty
+        // staged directory silences `templates not found` on every init/clone.
+        templates = File(getFilesDir(), "templates").apply { mkdirs() }
         linkGitBin("git", "libgit.so")
+        // Dashed helpers Git executes for local transport and maintenance.
+        for (helper in listOf("git-upload-pack", "git-receive-pack", "git-upload-archive")) {
+            linkGitBin(helper, "libgit.so")
+        }
         for (scheme in listOf("http", "https", "ftp", "ftps")) {
             linkGitBin("git-remote-$scheme", "libgitremote.so")
         }
-    }
-
-    /**
-     * Writes the system DNS servers where the bundled Git can find them.
-     *
-     * Git's libc is musl, which resolves through /etc/resolv.conf -- a file
-     * Android does not have. Without nameservers musl falls back to
-     * 127.0.0.1:53, where nothing listens, and every HTTPS clone fails with
-     * "Could not resolve host". The engine environment points musl at this
-     * file through OPENCODE_RESOLV_CONF; bionic clients (the WebView, the
-     * engine itself) use Android's own resolver and are unaffected.
-     */
-    private fun stageResolvConf(): String {
-        val file = File(getFilesDir(), "resolv.conf")
-        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val dns = connectivity.activeNetwork
-            ?.let(connectivity::getLinkProperties)
-            ?.dnsServers
-            .orEmpty()
-            .mapNotNull { it.hostAddress?.substringBefore('%') }
-        // No servers (airplane mode mid-spawn) keeps the previous file: a
-        // stale resolver still beats musl's 127.0.0.1 fallback.
-        if (dns.isNotEmpty()) file.writeText(dns.joinToString("") { "nameserver $it\n" })
-        return file.absolutePath
     }
 
     /** Creates one `bin/<name>` symlink pointing into nativeLibraryDir. */
@@ -526,6 +565,8 @@ export PS1
             if (!binary.exists()) {
                 Log.e(TAG, "engine binary missing at ${binary.absolutePath}")
                 State.set(null, null)
+                setPhase(PHASE_FAILED)
+                refreshNotification()
                 return
             }
             val home = data.absolutePath
@@ -543,11 +584,11 @@ export PS1
                 "GIT_EXEC_PATH" to gitbin.absolutePath,
                 "GIT_CONFIG_SYSTEM" to gitconfig.absolutePath,
                 "GIT_SSL_CAINFO" to cacert.absolutePath,
+                "GIT_TEMPLATE_DIR" to templates.absolutePath,
                 // No `less` exists on Android; without this `git log` dies with
                 // "unable to execute pager 'less'" in the terminal.
                 "GIT_PAGER" to "cat",
                 "PAGER" to "cat",
-                "OPENCODE_RESOLV_CONF" to stageResolvConf(),
                 "OPENCODE_ANDROID_PTY_BROKER" to broker.address(),
                 "OPENCODE_ANDROID_PTY_BROKER_TOKEN" to broker.token(),
                 "OPENCODE_ANDROID_TERMINAL_WORKSPACE_FILE" to File(getFilesDir(), "terminal-workspace").absolutePath,
@@ -565,6 +606,8 @@ export PS1
             } catch (exception: Exception) {
                 Log.e(TAG, "engine spawn failed", exception)
                 State.set(null, null)
+                setPhase(PHASE_FAILED)
+                refreshNotification()
                 return
             }
             engine.set(spawnAttempt)
@@ -574,7 +617,7 @@ export PS1
             thread(name = "opencode-engine-stdout") { drainLogs(spawnAttempt.inputStream) }
             thread(name = "opencode-engine-stderr") { drainLogs(spawnAttempt.errorStream) }
             watching(spawnAttempt)
-            enginePhase = PHASE_RUNNING
+            setPhase(PHASE_RUNNING)
             refreshNotification()
             Log.i(TAG, "engine spawned")
         }
@@ -601,10 +644,16 @@ export PS1
         thread(name = "opencode-engine-watch") {
             val started = SystemClock.uptimeMillis()
             val code = runCatching { process.waitFor() }.getOrDefault(-1)
+            // A crash before the bind line means the engine never became
+            // usable. Retrying a deterministic startup crash five times only
+            // delays the genuine failure screen (e.g. unsupported runtime),
+            // so cap consecutive pre-ready exits at three attempts while
+            // keeping the larger budget for mid-run crashes.
+            val published = State.baseurl != null
             engine.compareAndSet(process, null)
             if (stopped.get()) return@thread
             Log.w(TAG, "engine exited code=$code")
-            enginePhase = PHASE_RESTARTING
+            setPhase(PHASE_RESTARTING)
             refreshNotification()
             State.set(null, null)
             // Lets a hosting Activity re-run its sync poll; the supervisor's own
@@ -614,10 +663,11 @@ export PS1
             // A run that survived this long is not a crash loop: start the
             // budget fresh so a later unrelated crash still gets retries.
             if (SystemClock.uptimeMillis() - started > STABLE_ENGINE_MS) restarts = 0
+            startupFailures = if (published) 0 else startupFailures + 1
             restarts += 1
-            if (restarts > 5) {
+            if (restarts > 5 || startupFailures > 2) {
                 Log.e(TAG, "engine restart budget exhausted; giving up")
-                enginePhase = PHASE_STARTING
+                setPhase(PHASE_FAILED)
                 refreshNotification()
                 return@thread
             }
@@ -627,15 +677,29 @@ export PS1
     }
 
     private fun killEngine() {
-        val process = engine.getAndSet(null) ?: return
-        try {
-            process.destroy()
-        } catch (_: Exception) {}
-        try {
-            if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+        // Waits for an in-flight spawn so a teardown racing boot cannot leave
+        // an orphan engine process behind after killEngine() returns.
+        spawnLock.withLock {
+            val process = engine.getAndSet(null) ?: return
+            try {
+                process.destroy()
+            } catch (_: Exception) {}
+            try {
+                if (!process.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(1000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
-        } catch (_: InterruptedException) {}
+            if (stopped.get()) State.set(null, null)
+        }
+    }
+
+    /** Updates the notification phase and the failure flag MainActivity polls. */
+    private fun setPhase(phase: String) {
+        enginePhase = phase
+        State.engineFailed = phase == PHASE_FAILED
     }
 
     private fun newToken(): String {
@@ -659,6 +723,7 @@ export PS1
         private const val PHASE_RUNNING = "running"
         private const val PHASE_RESTARTING = "restarting"
         private const val PHASE_STOPPING = "stopping"
+        private const val PHASE_FAILED = "failed"
         const val ENGINE_LIBRARY_NAME = "libopencode.so"
         const val LOOPBACK_HOST = "127.0.0.1"
         val LISTENING_REGEX = Regex("""server listening on (\S+)""")
@@ -667,8 +732,14 @@ export PS1
 
         fun start(context: Context) {
             // onCreate promotes the service immediately; Android requires the
-            // promotion to happen within five seconds of this call.
-            context.startForegroundService(Intent(context, EngineService::class.java))
+            // promotion to happen within five seconds of this call. Background
+            // FGS-start restrictions throw; log instead of crashing the caller
+            // (the splash gate then surfaces the genuine failure + Retry).
+            try {
+                context.startForegroundService(Intent(context, EngineService::class.java))
+            } catch (caught: Exception) {
+                Log.w(TAG, "could not start engine service", caught)
+            }
         }
     }
 }

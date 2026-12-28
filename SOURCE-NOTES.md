@@ -23,13 +23,16 @@ this tree.
 | Console marketing videos (`*.mp4`) | ~42 MB of website media, not used by the Android app | Available in the upstream `sst/opencode` repository |
 | Build outputs, APKs, screenshots, caches | Generated locally | `gradlew assembleRelease` |
 
-The small companion executables (`librg.so`, `libgit.so`, `libgitremote.so`)
-are included for both ABIs so that the repository builds without a host
+The small companion libraries (`librg.so`, `libgit.so`, `libgitremote.so`) are
+included for both ABIs so that the repository builds without a host
 cross-toolchain. Their SHA-256 values are pinned in
-`packages/android/companions.sha256`; the recipes that regenerate them are
-`packages/android/script/build-rg-android.ts` (official hash-pinned ripgrep
-release) and `packages/android/script/build-git-android.ts` (Git 2.56.0
-cross-compiled from hash-pinned sources).
+`packages/android/companions.sha256`. Since 2.5.0 they are Android NDK r27
+bionic ELFs built for 16 KB pages (ripgrep 15.2.0 + Git 2.56.0 from
+hash-pinned sources, with zlib 1.3.2, mbedTLS 3.6.7 and curl 8.23.0) by
+`packages/android/script/build-companions-16k.sh` /
+`.github/workflows/android-companions.yml`; `script/build-git-android.ts`
+re-verifies the pins and stages the Git binaries. The former zig/musl static
+companions are retired (musl assumes 4 KB pages and fails the 16 KB check).
 
 The engine binary is built from the source in this tree by
 `script/build-engine.ts`, not downloaded prebuilt. The UI is embedded in that

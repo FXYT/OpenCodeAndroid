@@ -98,6 +98,7 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
         cancelled.set(false)
         val gen = generation.incrementAndGet()
         prefs.edit().putLong(KEY_LAST_CHECK_AT, System.currentTimeMillis()).apply()
+        cleanupCachedApks()
         emitState(state("checking"))
         thread(name = "opencode-update-check") {
             val release = fetchLatestRelease()
@@ -168,6 +169,7 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
     fun checkBlocking() {
         loadPending()
         prefs.edit().putLong(KEY_LAST_CHECK_AT, System.currentTimeMillis()).apply()
+        cleanupCachedApks()
         val next = evaluate(fetchLatestRelease())
         if (next.optString("status") == "download-required") {
             requiredVersion = next.optString("version")
@@ -214,6 +216,8 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
         emitState(state("downloading", version))
         thread(name = "opencode-update-download") {
             val file = File(context.cacheDir, "opencode-$version.apk")
+            cleanupCachedApks(keep = file.name)
+            runCatching { file.delete() }
             var error: String? = null
             if (!downloadFile(url, file) { percent -> postDownloadProgress(version, percent) }) {
                 error = "Could not download the update APK from GitHub."
@@ -234,7 +238,10 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             }
             if (error == null) error = verifyArchive(file)
             if (error == null) error = commit(file)
-            if (error != null) file.delete()
+            // commit() has copied the APK into the installer session (or
+            // failed/abandoned it); the cache copy is never needed afterwards.
+            // Leaving it behind wasted tens of MB per update.
+            runCatching { file.delete() }
             val message = error
             val staged = version
             handler.post {
@@ -356,6 +363,7 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             }
             return
         }
+        cleanupCachedApks()
         // Success: the system is swapping the app (and killing this process).
         if (code == PackageInstaller.STATUS_SUCCESS) return
         handler.post {
@@ -402,13 +410,13 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             return JSONObject().put("status", "up-to-date")
         }
         val assets: JSONArray = release.optJSONArray("assets") ?: JSONArray()
-        // Releases publish per-ABI APKs next to the universal one. The updater
-        // must pick the universal asset (installable on every device), not
-        // silently report "up-to-date" just because several assets exist.
+        // Releases publish per-ABI APKs next to the universal one. Prefer the
+        // build matching this device's primary ABI (roughly half the download
+        // and cache footprint), falling back to universal for unknown ABIs.
         val asset = pickApkAsset(assets)
             ?: return JSONObject()
                 .put("status", "error")
-                .put("message", "The latest release does not publish a universal APK asset.")
+                .put("message", "The latest release does not publish an APK asset compatible with this device.")
         val url = asset.optString("browser_download_url")
         if (url.isBlank()) return JSONObject().put("status", "up-to-date")
         return JSONObject()
@@ -421,15 +429,38 @@ class UpdateManager(private val context: Context, private val emit: (JSONObject)
             .put("notes", release.optString("body").take(MAX_NOTES_CHARS))
     }
 
-    /** The universal APK asset: name contains "universal", else the sole APK asset. */
+    /**
+     * Picks the smallest installable APK for this device: the asset whose
+     * name ends in `-<abi>.apk` for the first ABI in Build.SUPPORTED_ABIS that
+     * has one (e.g. `OpenCode-2.5.0-arm64-v8a.apk`), else the universal APK
+     * asset (`name` contains "universal"), else the sole APK asset.
+     */
     private fun pickApkAsset(assets: JSONArray): JSONObject? {
         val apks = mutableListOf<JSONObject>()
         for (index in 0 until assets.length()) {
             val asset = assets.optJSONObject(index) ?: continue
             if (asset.optString("name").lowercase().endsWith(".apk")) apks.add(asset)
         }
+        if (apks.isEmpty()) return null
+        for (abi in Build.SUPPORTED_ABIS) {
+            val suffix = "-${abi.lowercase()}.apk"
+            apks.firstOrNull { it.optString("name").lowercase().endsWith(suffix) }?.let { return it }
+        }
         return apks.firstOrNull { it.optString("name").lowercase().contains("universal") }
             ?: apks.singleOrNull()
+    }
+
+    /** Removes cached update APKs (all of them, or all except [keep]). */
+    private fun cleanupCachedApks(keep: String? = null) {
+        runCatching {
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("opencode-") &&
+                    file.name.endsWith(".apk") && file.name != keep
+                ) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
     }
 
     private fun downloadFile(url: String, target: File, onProgress: (Int) -> Unit = {}): Boolean {

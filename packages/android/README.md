@@ -38,8 +38,11 @@ cross-compile target, and the UI is the untouched `packages/app` build.
 | `.../Bridge.kt` | `window.OpenCodeAndroid` (`notify`, `openExternal`, `openBrowser`) |
 | `script/build-engine.ts` | Runs the official CLI build for both Android ABIs with release version provisioning, then populates jniLibs |
 | `script/populate-jni-libs.ts` | Places the engine ELF into jniLibs after engine builds |
-| `script/build-rg-android.ts` | Ships ripgrep for Android from the official 15.2.0 static musl release assets (both ABIs, hash-pinned) |
-| `script/build-git-android.ts` | Verifies the hash-pinned Git 2.56.0 sources and stages the cross-built static `libgit.so`/`libgitremote.so` ELFs into jniLibs |
+| `script/build-rg-android.ts` | Retired: the official 15.2.0 static musl release binaries fail the 16 KB page-size RELRO/alignment check (see `build-companions-16k.sh`) |
+| `script/build-git-android.ts` | Verifies the pinned Git 2.56.0 / curl / mbedTLS / zlib / cacert sources, checks each ELF's machine, strips and stages the NDK-built `libgit.so`/`libgitremote.so` into jniLibs (invoked by `build-companions-16k.sh`) |
+| `script/build-companions-16k.sh` | Builds ripgrep 15.2.0 + Git 2.56.0 companions from pinned sources against NDK r27 bionic with 16 KB page-size + full RELRO flags (run by `.github/workflows/android-companions.yml`) |
+| `script/check-elf-16k.py` | CI gate: verifies PT_LOAD 16 KB alignment and 16 KB-aligned RELRO end on every bundled ELF (jniLibs, built engines, APK extracts) |
+| `script/trim-apk.py` | Release helper: zlib-level-9 recompression of deflated APK entries and per-ABI APK extraction (keeps STORED entries stored) |
 | `script/sync-upstream.ts` | Fetches + merges the official OpenCode repo into this port's branch |
 | `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts` | Gradle build definition |
 
@@ -118,70 +121,66 @@ Selected Android notes:
   normalized bytes, so both sides hash the same content regardless of the
   checkout's line endings.
 
-## Building the ripgrep companion
+## Building the native companions (16 KB pages)
 
-The engine uses ripgrep for file search (`packages/core/src/ripgrep`). Android
-executes it from `nativeLibraryDir` as `librg.so`, which is exactly where the
-engine's android resolver looks. Since ripgrep **15.2.0** the official
-releases include static `aarch64-unknown-linux-musl` assets — self-contained
-ELF binaries that run natively under the Android (bionic) loader — so no
-NDK/rust toolchain is involved (the former 15.1.0 NDK source build is gone;
-it could not even run on Windows Smart App Control hosts, which block cargo's
-unsigned build scripts with `os error 4551`):
+The engine uses ripgrep for file search (`packages/core/src/ripgrep`) and Git for
+diff/review/worktree support (`core/src/git.ts`, `plugin/vcs/git.ts`). Android
+has no preinstalled git and `nativeLibraryDir` is the only executable location,
+so the port ships three native companions per ABI:
 
-| ABI | Official 15.2.0 asset | tarball sha256 (pinned constant + sidecar) |
+| jniLibs entry | Built from | Role |
 | --- | --- | --- |
-| arm64-v8a | `aarch64-unknown-linux-musl` | `800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915` |
-| x86_64 | `x86_64-unknown-linux-musl` | `33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c` |
+| `librg.so` | ripgrep 15.2.0 source (`--features pcre2`) | file search; the engine's android resolver takes `librg.so` from `nativeLibraryDir` (it is not symlinked into the terminal `PATH`) |
+| `libgit.so` | Git 2.56.0 | engine git operations (`gitExecutable()` resolves it next to the engine) and the terminal's `git` symlink |
+| `libgitremote.so` | `git-remote-http` | URL remote helper; `EngineService` symlinks `git-remote-{http,https,ftp,ftps}` onto it under `GIT_EXEC_PATH` (remote-curl dispatches on the URL, not argv[0]) |
+
+**Why bionic, not musl:** the official ripgrep 15.2.0 static musl assets
+failed Android 15's 16 KB page check (RELRO end and/or PT_LOAD alignment not
+16 KB-aligned), and musl's allocator assumes 4 KB pages. 2.5.0 therefore
+rebuilds all three companions from pinned sources against Android NDK r27
+clang + bionic (API 26) with
+`-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro
+-Wl,-z,now`. The resulting ELFs are dynamic bionic shared objects (`NEEDED`
+only `libc.so`, `libdl.so`) with full RELRO / `BIND_NOW`.
+
+Pinned sources (SHA-256 verified inside the script): ripgrep 15.2.0, Git
+2.56.0 (digest cross-checked against kernel.org's signed `sha256sums.asc`),
+zlib 1.3.2, mbedTLS 3.6.7, curl 8.23.0, plus the Mozilla CA bundle in
+`assets/cacert.pem` (hash-pinned in `build-git-android.ts`).
 
 ```sh
-bun run script/build-rg-android.ts        # or: --abi=arm64-v8a / --abi=x86_64
+# on a Linux host with the NDK r27 installed (CI runs this in
+# .github/workflows/android-companions.yml and uploads the ELFs):
+ANDROID_NDK_LLVM_BIN=/path/to/ndk/.../bin bash script/build-companions-16k.sh   # or: ... arm64-v8a / x86_64
 ```
 
-The script downloads the pinned assets (cached under `.cache/`), verifies each
-download against the release's own `.sha256` sidecar AND the pinned constant,
-extracts, and installs the binary as `jniLibs/<abi>/librg.so`. Cached archives
-are re-verified against the pin on every run, so replaced release assets cannot
-slip through. (`core/src/ripgrep/binary.ts` still pins 15.1.0 for its runtime
-download on other host platforms; the android branch never downloads — it only
-takes `librg.so` from `nativeLibraryDir`.)
+Build notes:
 
-## Building the git companion
+- bionic folds pthreads into libc, so `PTHREAD_LIBS` is empty and
+  `bionic-compat.h` provides a no-op `pthread_setcancelstate` shim for Git.
+- bionic only exposes `getrandom(2)` from API 28 and minSdk is 26, so Git uses
+  `CSPRNG_METHOD = /dev/urandom` (upstream wrapper.c fallback).
+- Git resolves through Android's native resolver; there is no `resolv.conf`
+  shim (`OPENCODE_RESOLV_CONF` was removed in 2.5.0).
+- The `cacert.pem` staged for `GIT_SSL_CAINFO` is a public bundle; no private
+  keys are shipped.
 
-Upstream diff/review/worktree support is Git-powered (`core/src/git.ts`,
-`plugin/vcs/git.ts`). Android has no preinstalled git and executes native code
-only from `nativeLibraryDir`, so the port cross-compiles Git **2.56.0** from the
-pinned upstream tarball (digest from kernel.org's signed `sha256sums.asc`) into
-two fully static musl ELFs, shipped as:
-
-| jniLibs entry | Produced from | Role |
-| --- | --- | --- |
-| `libgit.so` | the core git binary | engine git operations (`gitExecutable()` resolves it next to the engine, like ripgrep) |
-| `libgitremote.so` | `git-remote-http` | URL remote helper; at boot `EngineService` symlinks `git-remote-{http,https,ftp,ftps}` onto it under `GIT_EXEC_PATH` (remote-curl dispatches on the remote's URL, not argv[0]) |
-
-Link strategy: static links of pinned zlib 1.3.2 → mbedTLS 3.6.7 LTS → curl
-8.23.0 (all built from their own upstream sources through zig 0.14.1 as the
-cross-compiler plus the NDK's llvm-ar/llvm-strip); no dynamic dependencies, so
-the bionic loader runs them directly. The full recipe is in the header of
-[`script/build-git-android.ts`](script/build-git-android.ts), with per-ABI
-`config.mak` knobs documented there (`NO_REGEX=NeedsStartEnd`, `NO_RUST`, ...).
-
-```sh
-bun run script/build-git-android.ts        # or: --abi=arm64-v8a / --abi=x86_64
-```
-
-The repository snapshot already ships these ELFs for both ABIs so a plain
-checkout builds without a host git toolchain. They are pinned in
-[`companions.sha256`](companions.sha256); run `sha256sum -c companions.sha256`
-to verify them, and regenerate with the script above if you change any pinned
-source or compiler version.
+The repository already ships the resulting ELFs for both ABIs so a plain
+checkout builds without a host companion toolchain. They are pinned in
+[`companions.sha256`](companions.sha256); run
+`python3 script/check-elf-16k.py app/src/main/jniLibs/*/*.so` and compare
+`sha256sum` output against it to verify them. Regenerate through the
+workflow/script above when a pinned source or toolchain changes.
 
 `EngineService.stageGitSupport()` then prepares Git's runtime needs at boot:
-the engine env gets `GIT_CONFIG_SYSTEM` (a lowest-precedence default identity
-"OpenCode <opencode@localhost>" so commits work on stock devices — any user
-configuration wins), `GIT_SSL_CAINFO` (Mozilla's CA bundle, hash-pinned in
-`assets/cacert.pem`), and `PATH`/`GIT_EXEC_PATH` pointing at the
-`bin/<git-name> → lib*.so` symlink farm. Git helpers the app does not ship
+the engine env gets `GIT_CONFIG_SYSTEM` (lowest-precedence default identity
+"OpenCode <opencode@localhost>" plus `safe.directory=*` on Android so
+shared-storage repos do not trip Git's dubious-ownership check),
+`GIT_SSL_CAINFO`, `GIT_TEMPLATE_DIR` (an empty staged directory, since the
+compiled-in template path points at the CI build directory), and
+`PATH`/`GIT_EXEC_PATH` pointing at the `bin/<git-name> → lib*.so` symlink farm
+(`git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive`, and
+`git-remote-{http,https,ftp,ftps}`). Git helpers the app does not ship
 (ssh-style remotes, credential managers, per-remote tools) are intentionally
 absent.
 
@@ -209,6 +208,15 @@ and verify the APK's `libopencode.so` entries hash-match `jniLibs`.
 The first `assembleDebug` downloads the Gradle Kotlin/Android plugins from
 Google's Maven; keep network access enabled.
 
+Release packaging (`.github/workflows/android-release.yml`) additionally checks
+every ELF (jniLibs, freshly built engines, and all 10 native libraries
+extracted from the assembled APK) with `script/check-elf-16k.py`, recompresses
+the unsigned APK's deflated entries at zlib level 9 via `script/trim-apk.py`,
+derives the per-ABI APKs from that same recompressed archive, zipaligns and
+signs them, verifies the signing certificate (`32b44b2d…b65cb450`) and
+badging (`ai.opencode.android`, `versionCode` / `versionName`), and refuses to
+overwrite an already-published release tag.
+
 ## Runtime notes
 
 - The engine serves its real origin on `http://127.0.0.1:<port>`; the WebView
@@ -227,11 +235,16 @@ Google's Maven; keep network access enabled.
 - Engine lifecycle: the engine is a child of the app process, supervised by a
   foreground service (`specialUse`) with one ongoing, silent notification. The
   notification is a control panel: engine status (Starting/Running/Restarting/
-  Stopping), the live terminal count, an **Exit** action that gracefully stops
-  the engine, PTYs and process while preserving on-disk data, and an
+  Stopping/Failed), the live terminal count, an **Exit** action that gracefully
+  stops the engine, PTYs and process while preserving on-disk data, and an
   **Acquire/Release wake lock** toggle backed by a real partial wake lock.
   Actions work from the shade without opening the app. Swiping the app away
-  stops it like closing a terminal (`onTaskRemoved` tears down cleanly).
+  stops it like closing a terminal (`onTaskRemoved` tears down off the main
+  thread, waiting for the engine child). Pre-ready engine crashes are capped at
+  three attempts; after that the phase becomes explicit **Failed**
+  (`Engine stopped — retry in OpenCode`), the foreground notification is
+  dropped while the app is in front, and the UI shows the failed state with a
+  Retry action instead of waiting out a startup timeout.
   The momentary notifications the original UI posts (`platform/android.ts` →
   `Bridge.notify`) keep working with their own runtime permission prompt.
 - Executables land in `nativeLibraryDir` (`useLegacyPackaging` keeps them as
@@ -248,13 +261,26 @@ Google's Maven; keep network access enabled.
   separate thing: the engine refreshes the live models.dev catalog at runtime
   (etag-cached), so new models reach the app without any port-side code.
 - In-app updates run through `UpdateManager.kt` against this port's own
-  repo (`FXYT/OpenCodeAndroid` GitHub Releases). A release may publish
-  universal, arm64 and x86_64 APKs; the updater deliberately picks the
-  universal asset so every device can install the same update. It refuses
-  assets without GitHub's SHA-256 `digest`, re-hashes the download locally,
-  checks the package name, signing certificate and version code, then installs
-  through Android's `PackageInstaller`. Same key + same package means app
-  data survives the overlay.
+  repo (`FXYT/OpenCodeAndroid` GitHub Releases). A release publishes universal,
+  arm64-v8a and x86_64 APKs; the updater prefers the per-ABI asset matching
+  `Build.SUPPORTED_ABIS` (`OpenCode-<version>-<abi>.apk`), falls back to the
+  universal APK and then a sole APK. It refuses assets without GitHub's SHA-256
+  `digest`, re-hashes the download locally, checks the package name, signing
+  certificate and version code, then installs through Android's
+  `PackageInstaller`. Same key + same package means app data survives the
+  overlay. Cached update APKs are deleted after check/install/exit.
+- **16 KB page sizes (Android 15+):** every bundled ELF (`libopencode.so`,
+  `libopencodepty.so`, `librg.so`, `libgit.so`, `libgitremote.so` for both
+  ABIs) passes `script/check-elf-16k.py` in CI. The companions and
+  `libopencodepty.so` link for 16 KB pages; the engine binaries already carry
+  16 KB-aligned load segments. **Known upstream limit:** Bun 1.4.4's
+  JavaScriptCore aborts on a 16 KB-page x86_64 kernel (`WTF::pageSize`
+  RELEASE_ASSERT against the 4 KB `CeilingOnPageSize`; `USE_64KB_PAGE_BLOCK=0`
+  in Bun's WebKit build), so the x86_64 engine cannot start there; the app
+  fails after three attempts with the explicit Failed state. Rebuilding
+  Bun/WebKit for Android x86_64 is out of scope. arm64 (JSC allows 64 KB
+  pages) is expected to work but is not device-verified in this tree. 4 KB
+  devices are unaffected.
 - MIUI/battery note: MIUI's cached-app freezer can stop cached apps at the
   uid process-group level (engine child included; sessions survive — the
   engine resyncs on reopen and the supervisor respawns within its budget).

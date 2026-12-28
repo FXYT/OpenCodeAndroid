@@ -771,3 +771,47 @@ Kept for evidence completeness; each was device-verified in its round:
 Nothing above is claimed done without its evidence; remaining items are
 blocked on external decisions, credentials, or physical-device actions
 exactly as the audit instruction requires.
+
+## 11. 2.5.0 security and release-control addendum (2026-12-28)
+
+- **Native companion provenance changed.** The zig/musl static companions are
+  retired (musl assumes 4 KB pages; official ripgrep 15.2.0 musl assets fail
+  the 16 KB RELRO/alignment check). `librg.so`, `libgit.so` and
+  `libgitremote.so` for both ABIs are now NDK r27 bionic ELFs (API 26) built
+  from SHA-256-pinned sources (ripgrep 15.2.0 `--features pcre2`, Git 2.56.0,
+  zlib 1.3.2, mbedTLS 3.6.7, curl 8.23.0) by `script/build-companions-16k.sh`
+  / `.github/workflows/android-companions.yml`, pinned in
+  `companions.sha256` (verified: all six match the tree).
+- **No protection weakened for 16 KB.** Every companion keeps full RELRO and
+  `BIND_NOW` (`-Wl,-z,relro -Wl,-z,now`); `libopencodepty.so` gains the same
+  flags plus 16 KB max/common page size in `CMakeLists.txt`. NEEDED is only
+  `libc.so` + `libdl.so` (bionic); `check-elf-16k.py` now gates jniLibs, both
+  freshly built engines, and all 10 native libraries extracted from the
+  assembled release APK. The engine ELFs report `relro=absent` in their
+  program headers (unchanged upstream Bun artefacts).
+- **Engine x86_64 16 KB is an upstream Bun/JSC limit**, not bypassed or
+  binary-patched: `WTF::pageSize` RELEASE_ASSERTs against the compile-time
+  4 KB `CeilingOnPageSize` on x86_64 Linux/Android; Bun builds WebKit with
+  `USE_64KB_PAGE_BLOCK=0` and needs a cross-built Android ICU to change it.
+  The app caps pre-ready startup exits at three, sets an explicit failed
+  state, and drops the foreground notification while failed in front. Residual
+  risk: the x86_64 engine is non-functional on 16 KB-page kernels until
+  upstream Bun supports it; arm64 16 KB is expected (JSC allows 64 KB pages)
+  but not device-verified.
+- **Attack surface trimmed.** Removed the musl `resolv.conf` staging code and
+  `ConnectivityManager` usage from `EngineService` (bionic Git uses Android's
+  resolver natively). `GIT_TEMPLATE_DIR` is an empty app-private directory;
+  `GIT_CONFIG_SYSTEM` carries the default identity and Android-only
+  `safe.directory=*`. No new permissions, exported components or WebView
+  settings changes.
+- **Release control.** `.github/workflows/android-release.yml` refuses to
+  overwrite an already-published release tag (only an unpublished draft from
+  an interrupted run is replaced), recompresses deflated entries at zlib 9
+  while keeping STORED entries stored, pins the signing certificate
+  (`32b44b2d…b65cb450`), asserts `ai.opencode.android` / `versionCode 10` /
+  `2.5.0`, and emits `SHA256SUMS.txt`. Matching the prior cycle, 2.5.0 is the
+  single consolidated release; no interim versions were published.
+- **Residual risks unchanged:** engine-owned provider keys live in
+  app-private storage (not Keystore-wrapped unless the engine does so),
+  debug signing identity retained for update continuity, best-effort RE
+  resistance only, and no physical ARM64 hardware run in this cycle.

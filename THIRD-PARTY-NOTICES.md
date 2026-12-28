@@ -38,12 +38,14 @@ the linked upstream projects.
 
 ### GPL source availability
 
-Git 2.56.0 is distributed inside the APK as a statically linked executable.
-The complete corresponding source is the unmodified upstream release tarball
-used by `packages/android/script/build-git-android.ts` (hash-pinned there), and
-its build recipe is published in this repository. For three years from the
-date of distribution, the corresponding source is available from that script
-and, on request, from the maintainers through
+Git 2.56.0 is distributed inside the APK as native companion binaries
+(`libgit.so`, `libgitremote.so`), built from the unmodified upstream release
+tarball (hash-pinned in `packages/android/script/build-git-android.ts`) with
+zlib 1.3.2, mbedTLS 3.6.7 and curl 8.23.0 by
+`packages/android/script/build-companions-16k.sh`; the complete build recipe
+is published in this repository. For three years from the date of
+distribution, the corresponding source is available from that script and, on
+request, from the maintainers through
 <https://github.com/FXYT/OpenCodeAndroid/issues>.
 
 ## Fonts and brand assets

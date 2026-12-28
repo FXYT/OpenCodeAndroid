@@ -2,9 +2,12 @@
 /**
  * Verifies and stages Git for Android into `app/src/main/jniLibs/`.
  *
- * Unlike ripgrep (build-rg-android.ts), upstream Git publishes no official
- * static-musl release binaries, so the ELFs are cross-compiled from the pinned
- * sources on a build host before this script runs. Reproducibility lives in:
+ * Upstream Git publishes no official Android binaries, so the ELFs are
+ * compiled from the pinned sources on a build host by
+ * `script/build-companions-16k.sh` (Android NDK r27 bionic, API 26,
+ * `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro
+ * -Wl,-z,now`); this script then re-verifies every pin, checks the ELF and
+ * stages the stripped binaries. Reproducibility lives in:
  *
  * 1. verifying every pinned source below against its sha256 — the Git tarball's
  *    digest is cross-checked into kernel.org's signed `sha256sums.asc`, and the
@@ -21,40 +24,12 @@
  *    and its scheme names are created by EngineService.symlinkGitBin at runtime
  *    under GIT_EXEC_PATH (git-remote-http/https/ftp/ftps → libgitremote.so).
  *
- * Build recipe (run once per ABI on the build host with zig 0.14.1 as CC, the
- * NDK's llvm-ar as AR, GNU make + sh for the Git Makefile; full command lines
- * and per-step verify output live in .cache/git-build/logs):
- *
- *   # toolchain root $b = packages/android/.cache/git-build
- *   # triple/<CC>  aarch64 → aarch64-linux-musl,  x86_64 → x86_64-linux-musl
- *   # 1. zlib 1.3.2 (hand-built per Makefile's own default config)
- *   #    for z in srcs/zlib-1.3.2/*.c: zig cc --target=$C -O2 -fPIC
- *   #      -DZ_HAVE_UNISTD_H -c ... ; llvm-ar rcs sysroot-$arch/lib/libz.a
- *   # 2. mbedTLS 3.6.7 LTS: cmake -DCMAKE_SYSTEM_NAME=Linux
- *   #      -DCMAKE_SYSTEM_PROCESSOR=$arch -DCMAKE_C_COMPILER=shims/$C-gcc.cmd
- *   #      -DCMAKE_BUILD_TYPE=Release -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF
- *   #      -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON
- *   #      -DCMAKE_POSITION_INDEPENDENT_CODE=ON ; cmake --install
- *   # 3. curl 8.23.0: same cmake bases, plus -DBUILD_SHARED_LIBS=OFF
- *   #      -DBUILD_CURL_EXE=OFF -DCURL_USE_MBEDTLS=ON
- *   #      -DMBEDTLS_{INCLUDE_DIR,LIBRARY,MBEDX509_LIBRARY,MBEDCRYPTO_LIBRARY}
- *   #      -DCURL_ZLIB=ON -DZLIB_{INCLUDE_DIR,LIBRARY}
- *   #      -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF
- *   #      -DUSE_NGHTTP2=OFF -DCURL_DISABLE_LD[AP]S=ON -DCURL_USE_GSSAPI=OFF
- *   # 4. git: config.mak (both ABIs)
- *   #      NO_GETTEXT/NO_TCLTK/NO_PERL/NO_PYTHON/NO_EXPAT/NO_ICONV/NO_OPENSSL
- *   #      NO_REGEX = NeedsStartEnd   (musl lacks BSD REG_STARTEND)
- *   #      NO_RUST = YesPlease        (libgitcore needs cargo; optional upstream)
- *   #      NO_CROSS_DIRECTORY_HARDLINKS/NO_INSTALL_HARDLINKS = YesPlease
- *   #      CURLDIR/ZLIB_PATH = $b/sysroot-$arch, CURL_LDFLAGS = -lcurl
- *   #      EXTLIBS += -lmbedtls -lmbedx509 -lmbedcrypto
- *   #      CC = zig cc --target=$C, AR = llvm-ar, CFLAGS = -O2 -fPIC,
- *   #      LDFLAGS = -static
- *   #      make git git-remote-http git-remote-https
- *   # 5. place git and git-remote-http into $b/out/$abi/ (git-remote-https is
- *   #    a byte-identical copy of git-remote-http at link time; the scheme
- *   #    names are symlinks, so only one helper ships)
- *   # 6. fetch https://curl.se/ca/cacert.pem into $b/downloads (pin below)
+ * Build recipe: `script/build-companions-16k.sh` (Git 2.56.0, zlib 1.3.2,
+ * mbedTLS 3.6.7, curl 8.23.0; NDK r27 clang, API 26; bionic-compat.h shim for
+ * pthread_setcancelstate; CSPRNG_METHOD=/dev/urandom; PTHREAD_LIBS empty; CI
+ * `.github/workflows/android-companions.yml`). It leaves `git` and
+ * `git-remote-http` in `.cache/git-build/out/<arch>/` and `cacert.pem` in
+ * `.cache/git-build/downloads/`, then invokes this script per ABI.
  *
  * Run: bun run script/build-git-android.ts [--abi=arm64-v8a|x86_64]
  * Output: app/src/main/jniLibs/<abi>/libgit.so + libgitremote.so
