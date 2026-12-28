@@ -940,8 +940,8 @@ unverified.
 | 6 | Engine/teardown hardening | `onTaskRemoved`/`onDestroy` both ran teardown on main thread (waiting up to 5 s); `killEngine` did not wait for in-flight spawn (orphan risk); Exit action marked teardown inconsistently; `startForegroundService` restriction could throw uncaught | One-shot `teardownAsync` off main thread; `killEngine` takes `spawnLock` and waits 1.5 s + 1 s force; `shutdownFromNotification` shares the one-shot guard; `startForegroundService` wrapped; non-action `onStartCommand` promotes immediately then applies policy; failed engine demoted when in front | Source review; process checks after terminal + notification policy (engine pid 4477 under app 4094 on 4 KB; notify promoted with `terminals=1`) | Fixed; regression-tested on 4 KB emulator (no double teardown / no orphan observed) |
 | 7 | PTY broker robustness | Malformed JSON fields threw out of the HTTP handler; duplicate ids overwrote live `Terminal` entries (leaking child/fd); `spawned` raced reader/reaper exit frames; null `cwd` treated as string; idle sockets held threads; events stream could loop forever after terminate | try/catch -> error frame with id; containsKey + `putIfAbsent` race-safe reject/close; null-safe cwd; `spawned` before reader/reaper start; `soTimeout=15000`; events loop ends on `terminated` and flushes chunked end | Source review; terminal spawn + Ctrl+C + exit on 4 KB emulator (new broker active) | Fixed; core path regression-tested |
 | 8 | Notification tap replay / cold-start drop | Cold-start extra was read before page ready and never replayed; `onNewIntent` did not call `setIntent`; extra was not consumed | Queue title in `pendingNotificationTitle`, deliver on `onPageFinished` when page is the engine page, consume once, `setIntent(intent)` in `onNewIntent` | Source review | Fixed (code-verified; no device tap test this cycle) |
-| 9 | Updater cache growth + download size | Cache APKs never deleted after install/check; updater always picked universal APK | Delete cached `opencode-*.apk` on check/download/exit; keep only target during download; delete after commit; `pickApkAsset` prefers first `Build.SUPPORTED_ABIS` match `-<abi>.apk`, then universal, then sole APK; clearer error text | Source review; to be exercised live by the 2.4.0 -> 2.5.0 update E2E after publish (19.4) | Fixed; live E2E pending publish |
-| 10 | APK size | Deflated entries used Gradle default zlib level; 2.4.0 x86_64 89,446,384 B | `trim-apk.py` recompresses all deflated entries at zlib level 9, keeps STORED entries (resources.arsc), per-ABI splits from the same recompressed universal; zipalign + apksigner unchanged | Local 2.4.0 x86_64 experiment: 89,446,384 -> 89,142,863 B (-303,521 B, 22 s); 2.5.0 measured sizes in 19.4 | Fixed; sizes recorded in 19.4 |
+| 9 | Updater cache growth + download size | Cache APKs never deleted after install/check; updater always picked universal APK | Delete cached `opencode-*.apk` on check/download/exit; keep only target during download; delete after commit; `pickApkAsset` prefers first `Build.SUPPORTED_ABIS` match `-<abi>.apk`, then universal, then sole APK; clearer error text | Source review; live 2.4.0 -> 2.5.0 update E2E not run this cycle (emulator host lost WHPX; see 19.5) | Fixed; code-verified, live E2E pending |
+| 10 | APK size | Deflated entries used Gradle default zlib level; 2.4.0 x86_64 89,446,384 B | `trim-apk.py` recompresses all deflated entries at zlib level 9, keeps STORED entries (resources.arsc), per-ABI splits from the same recompressed universal; zipalign + apksigner unchanged | Local 2.4.0 x86_64 experiment: 89,446,384 -> 89,142,863 B (-303,521 B, 22 s); published 2.5.0 sizes and deltas in 19.5 | Fixed; published sizes verified (19.5) |
 | 11 | 16 KB build reproducibility | Companion build needed pthread shim, /dev/urandom CSPRNG, no `-lpthread` on bionic | `bionic-compat.h` + `CSPRNG_METHOD=/dev/urandom` + `PTHREAD_LIBS=`; pinned sources verified in script and staging; `android-companions.yml` run 51807835086 produced all six ELFs | CI run 51807835086 success; `companions.sha256` matches jniLibs (verified with Python) | Completed (CI-built) |
 | 12 | Physical ARM64 / 16 KB arm64 / API 26-28, 34-36 | No hardware / arm64 runtime | - | `adb devices` (x86_64 emulators only) | **Blocked (no hardware)** |
 
@@ -966,7 +966,9 @@ checked from the built APK as well).
 
 All six companion ELFs declare `BIND_NOW`, `FLAGS_1 NOW PIE`, and NEEDED only
 `libdl.so` and `libc.so` (bionic, API 26). `companions.sha256` matches the
-files in tree.
+files in tree. The `libopencode*.so` rows above were measured from the local
+pre-CI tree/debug APK; the final CI-built values extracted from the published
+APKs are recorded in 19.5.
 
 ### 19.3 Device evidence
 
@@ -1050,7 +1052,64 @@ files in tree.
   gitremote 3,981,064 -> 4,132,472 B because bionic static archives replace
   zig/musl). Published 2.5.0 APK sizes and SHA-256 are recorded in 19.5.
 
-### 19.5 Published-artifact verification (addendum, filled after CI publish)
+### 19.5 Published-artifact verification (2026-12-28)
 
-Pending: CI run, release asset hashes, live 2.4.0 -> 2.5.0 update E2E and
-failure-UI verification on 4 KB are appended here once completed.
+Workflow run [`52298183550`](https://github.com/FXYT/OpenCodeAndroid/actions/runs/52298183550)
+(`Android release build`, `workflow_dispatch`, `publish=true`) on commit
+`1d1ff7055c30dc156b71c738d1a98196553db523` completed **success**
+(2026-12-28T12:48:06Z -> 12:55:12Z); every step passed: companion `sha256sum -c`
++ 16 KB ELF check, Bun load, both-engine 16 KB check, release APK build, all
+10 extracted APK ELFs 16 KB check, zlib-9 trim / per-ABI split / sign / cert +
+badging assertions, publish. GitHub release
+[`2.5.0`](https://github.com/FXYT/OpenCodeAndroid/releases/tag/2.5.0) is
+published (not draft, not prerelease, 2026-12-28T12:55:09Z) with the notes from
+`RELEASE-NOTES-2.5.0.md` plus the `## SHA-256` block.
+
+Published assets (downloaded, re-hashed and verified against both
+`SHA256SUMS.txt` and GitHub's API digests):
+
+| Asset | Bytes | Delta vs 2.4.0 | SHA-256 |
+| --- | --- | --- | --- |
+| `OpenCode-2.5.0-universal.apk` | 175,040,859 | -876,544 B (-0.50%) | `f35cef70069e83d397d60a330fff639fe89f05c13d8e41794296ca2aa146039a` |
+| `OpenCode-2.5.0-arm64-v8a.apk` | 86,333,439 | -344,064 B (-0.40%) | `e79b2ab6c6e7745408a64d0341fc50bac058f6e013e303e3e3ec434458f902c9` |
+| `OpenCode-2.5.0-x86_64.apk` | 88,913,904 | -532,480 B (-0.60%) | `9c5650c0f32b0ea37f1742582751d77a327e84a72b6a17236fa7a0d455fe6ecd` |
+| `SHA256SUMS.txt` | 282 | - | `1aa4fa3075236288e39a887a2a0c8d351ee35d77bb4ac2889740752c5e432b3b` |
+
+2.4.0 baselines: universal 175,917,403 B, arm64-v8a 86,677,503 B, x86_64
+89,446,384 B. The x86_64 reduction splits into ~303.5 KB from zlib-9
+recompression (measured on the 2.4.0 APK) plus companion delta (bionic ELFs:
+`librg.so` 5,408,904 -> 4,927,856; `libgit.so` 4,083,008 -> 4,288,944;
+`libgitremote.so` 3,981,064 -> 4,132,472) and engine/package differences.
+No feature was removed.
+
+Per-APK checks on the downloaded assets:
+
+- `aapt2 dump badging`: `package: name='ai.opencode.android'
+  versionCode='10' versionName='2.5.0' ... compileSdkVersion='36'`.
+- `apksigner verify --verbose --print-certs`: APK Signature Scheme v2 + v3
+  verified on all three; one signer, certificate SHA-256
+  `32b44b2d6ffd0535ee5df83256b3e74816cd2820a50f9f89a9fa29bcb65cb450` (unchanged
+  debug identity for update continuity).
+- `resources.arsc` is STORED (compress_type 0) in all three APKs.
+- Native libraries: universal has 10 (5 per ABI), each split has 5. All pass
+  `script/check-elf-16k.py`:
+  - `libgit.so`, `libgitremote.so`, `librg.so`, `libopencodepty.so` (both
+    ABIs): `load-aligns=[0x4000,0x4000,0x4000,0x4000]` (pty: 3), `relro=end-16k-aligned`.
+  - `libopencode.so` arm64-v8a: `[0x4000,0x10000]` `relro=absent`;
+    x86_64: `[0x4000,0x4000]` `relro=absent`.
+- Published release-built sizes (vs the debug-APK/jniLibs values in 19.2,
+  which were measured before the final CI build): `libopencode.so` arm64
+  179,898,704 / x86_64 185,366,864; `libopencodepty.so` release 11,728 /
+  11,712 (debug 14,088 / 13,704). The published artifacts are authoritative.
+
+Release-control note: the workflow now refuses to overwrite a published
+release tag (only an unpublished draft from an interrupted run is replaced);
+this run created `2.5.0` fresh. Per-cycle rule held: one consolidated release,
+no interim version bumps, 2.4.0 assets untouched.
+
+Still not verified (honest scope): live 2.4.0 -> 2.5.0 in-app update E2E and
+installing the published x86_64 APK on the 4 KB emulator were not run after
+publish because the host lost WHPX acceleration (`HvHost` service stopped; the
+session has no elevation to restart it). Physical ARM64 devices, arm64 16 KB
+runtime, a failure-screen screenshot on 16 KB, and API 26-28 / 34-36 remain
+unverified as listed in 19.1.
